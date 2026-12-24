@@ -8,16 +8,21 @@ export default function HistoryPanel({ authToken }: { authToken: string | null }
   });
 
   useEffect(() => {
-    if (authToken && isVisible) {
-      fetch('/api/uploads', {
-        headers: { 'Authorization': `Bearer ${authToken}` }
-      })
-      .then(r => r.json())
+    // A different session (or none) must never see the previous user's list, even for a moment.
+    setUploads([]);
+    if (!authToken || !isVisible) return;
+    const controller = new AbortController();
+    fetch('/api/uploads', {
+      headers: { 'Authorization': `Bearer ${authToken}` },
+      signal: controller.signal,
+    })
+      .then(r => (r.ok ? r.json() : []))
       .then(data => {
-        if (Array.isArray(data)) setUploads(data);
+        if (!controller.signal.aborted && Array.isArray(data)) setUploads(data);
       })
-      .catch(console.error);
-    }
+      .catch(err => { if (err?.name !== 'AbortError') console.error(err); });
+    // A reply that arrives after the user changed is dropped.
+    return () => controller.abort();
   }, [authToken, isVisible]);
 
   const handleDismiss = () => {

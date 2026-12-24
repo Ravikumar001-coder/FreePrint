@@ -18,14 +18,34 @@
   <body>
     <div id="root"></div>
     <script>
-      window.onerror = function(msg, url, line, col, error) {
-        document.body.innerHTML += '<div style="color: red; padding: 20px; font-family: monospace; z-index: 9999; position: relative; background: white; width: 100vw; border-bottom: 1px solid black;">' + 
-          '<h3>Runtime Error!</h3>' + msg + '<br><br>' + (error && error.stack ? error.stack.replace(/\n/g, '<br>') : '') + '</div>';
-      };
-      window.addEventListener('unhandledrejection', function(event) {
-        document.body.innerHTML += '<div style="color: red; padding: 20px; font-family: monospace; z-index: 9999; position: relative; background: white; width: 100vw; border-bottom: 1px solid black;">' + 
-          '<h3>Unhandled Promise Rejection!</h3>' + event.reason + '<br><br>' + (event.reason && event.reason.stack ? event.reason.stack.replace(/\n/g, '<br>') : '') + '</div>';
-      });
+      // Show uncaught errors on a local dev machine only. The old version did
+      // `document.body.innerHTML += ...`, which re-created the whole page as lifeless copies (no button
+      // worked afterwards, on the live site too) and inserted the error text as HTML.
+      (function () {
+        if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) return;
+        function show(title, detail) {
+          var box = document.getElementById('dev-error-box');
+          if (!box) {
+            box = document.createElement('div');
+            box.id = 'dev-error-box';
+            box.setAttribute('style', 'position:fixed;left:8px;bottom:8px;max-width:min(560px,90vw);max-height:40vh;overflow:auto;z-index:2147483647;background:#fff;color:#b91c1c;border:1px solid #fca5a5;border-radius:8px;padding:10px 12px;font:12px/1.4 monospace;box-shadow:0 4px 16px rgba(0,0,0,.15)');
+            box.title = 'Click to dismiss';
+            box.onclick = function () { box.remove(); };
+            document.body.appendChild(box);
+          }
+          var entry = document.createElement('div');
+          entry.style.marginTop = '6px';
+          entry.textContent = title + ': ' + detail;
+          box.appendChild(entry);
+        }
+        window.addEventListener('error', function (e) {
+          show('Runtime error', (e.error && e.error.stack) || e.message);
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          var r = e.reason;
+          show('Unhandled promise rejection', (r && r.stack) || String(r));
+        });
+      })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>

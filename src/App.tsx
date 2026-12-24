@@ -43,7 +43,7 @@ import HelpModal from "./components/HelpModal";
 import { Agentation } from "agentation";
 import { usePdfThumbnails } from "./utils/usePdfThumbnails";
 import { CinematicFooter } from "./components/ui/motion-footer";
-import { getPDFFromDB, savePDFToDB } from "./utils/indexedDB";
+import { getPDFFromDB, savePDFToDB, clearPDFFromDB, transferPDFInDB } from "./utils/indexedDB";
 import { usePlans } from "./plans/PlansContext";
 
 const DEFAULT_CONFIG: ImpositionConfig = {
@@ -79,55 +79,57 @@ const DEFAULT_CONFIG: ImpositionConfig = {
   _version: 2, // Force reset for users with broken configs
 };
 
+// ── Saved workspace (localStorage) ─────────────────────────────────────────────
+const WORKSPACE_KEY = "imposer_workspace";
+const LEGACY_WORKSPACE_KEYS = ["imposer_config", "imposer_pdf_metadata"]; // unowned: visible to anyone
+const GUEST_ID_KEY = "imposer_guest_session";
+
+interface SavedWorkspace { owner: string; config: ImpositionConfig; metadata: PDFMetadata | null }
+
+/** A guest's work is tied to this tab's session, so the next visitor of a shared browser doesn't get it. */
+function guestWorkspaceOwner(): string {
+  try {
+    let id = sessionStorage.getItem(GUEST_ID_KEY);
+    if (!id) {
+      id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      sessionStorage.setItem(GUEST_ID_KEY, id);
+    }
+    return `guest:${id}`;
+  } catch {
+    return "guest:unavailable";
+  }
+}
+
+function readWorkspace(): SavedWorkspace | null {
+  try {
+    LEGACY_WORKSPACE_KEYS.forEach(k => localStorage.removeItem(k));
+    const raw = localStorage.getItem(WORKSPACE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed.owner !== "string") return null;
+    const config = parsed.config && parsed.config._version === DEFAULT_CONFIG._version
+      ? { ...DEFAULT_CONFIG, ...parsed.config }
+      : DEFAULT_CONFIG;
+    return { owner: parsed.owner, config, metadata: parsed.metadata ?? null };
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkspace(owner: string, config: ImpositionConfig, metadata: PDFMetadata | null) {
+  try {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({ owner, config, metadata } satisfies SavedWorkspace));
+  } catch {
+    // Quota or private mode: the workspace just won't survive a reload.
+  }
+}
+
 export default function App() {
-  const [config, setConfig] = useState<ImpositionConfig>(() => {
-    try {
-      const saved = localStorage.getItem("imposer_config");
-      const parsed = saved ? JSON.parse(saved) : null;
-      if (parsed && parsed._version === 1) {
-        return parsed;
-      }
-      return DEFAULT_CONFIG;
-    } catch {
-      return DEFAULT_CONFIG;
-    }
-  });
+  // The workspace (PDF, its details, layout settings incl. watermark) starts empty and is restored
+  // only once we know who is using the browser: see the workspace-owner effect below.
+  const [config, setConfig] = useState<ImpositionConfig>(DEFAULT_CONFIG);
   const [pdfFileBytes, setPdfFileBytes] = useState<ArrayBuffer | null>(null);
-  const [pdfMetadata, setPdfMetadata] = useState<PDFMetadata | null>(() => {
-    try {
-      const saved = localStorage.getItem("imposer_pdf_metadata");
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [pdfMetadata, setPdfMetadata] = useState<PDFMetadata | null>(null);
   const [uploadLoading, setUploadLoading] = useState(false);
-
-  useEffect(() => {
-    localStorage.setItem("imposer_config", JSON.stringify(config));
-  }, [config]);
-
-  useEffect(() => {
-    if (pdfMetadata) {
-      localStorage.setItem("imposer_pdf_metadata", JSON.stringify(pdfMetadata));
-    } else {
-      localStorage.removeItem("imposer_pdf_metadata");
-    }
-  }, [pdfMetadata]);
-
-  useEffect(() => {
-    const loadPdfBytes = async () => {
-      try {
-        const bytes = await getPDFFromDB();
-        if (bytes) {
-          setPdfFileBytes(bytes);
-        }
-      } catch (err) {
-        console.error("Failed to load PDF from IndexedDB", err);
-      }
-    };
-    loadPdfBytes();
-  }, []);
   const [uploadProgress, setUploadProgress] = useState(0);
   
   // Extract PDF Thumbnails dynamically
@@ -154,6 +156,67 @@ export default function App() {
     updateUser,
     refreshUser,
   } = useAuth();
+  // ── WORKSPACE OWNERSHIP ──────────────────────────────────────────────────────
+  // Saved work belongs to one account (or to one guest tab) and is shown only to it. Logging out,
+  // or the session ending, wipes it from this browser; a guest who logs in keeps their file.
+  const workspaceOwner = authLoading ? null : isAuthenticated && currentUser?.user_id ? `user:${currentUser.user_id}` : guestWorkspaceOwner();
+  const ownerRef = useRef<string | null>(null);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
+
+  useEffect(() => {
+    if (!workspaceOwner) return;
+    const prev = ownerRef.current;
+    if (prev === workspaceOwner) return;
+    ownerRef.current = workspaceOwner;
+    // No "cancelled" flag tied to this effect's cleanup: React (dev) runs effects twice on mount and
+    // the second run returns early above, which would orphan the restore. A late result is ignored
+    // by checking the owner instead.
+    const stillOwner = () => ownerRef.current === workspaceOwner;
+
+    const wipeWorkspace = () => {
+      setPdfFileBytes(null);
+      setPdfMetadata(null);
+      setConfig(DEFAULT_CONFIG);
+      setCompileSuccessText(null);
+      writeWorkspace(workspaceOwner, DEFAULT_CONFIG, null);
+      clearPDFFromDB().catch(err => console.error("Failed to clear saved PDF", err));
+    };
+
+    if (prev === null) {
+      // First load: restore only what this owner saved; anything else stored here is removed.
+      const saved = readWorkspace();
+      if (saved && saved.owner === workspaceOwner) {
+        setConfig(saved.config);
+        setPdfMetadata(saved.metadata);
+        getPDFFromDB(workspaceOwner)
+          .then(bytes => {
+            if (!stillOwner()) return;
+            if (bytes) setPdfFileBytes(bytes);
+            else setPdfMetadata(null); // details without the file: drop them
+          })
+          .catch(err => console.error("Failed to load PDF from IndexedDB", err))
+          .finally(() => { if (stillOwner()) setWorkspaceReady(true); });
+      } else {
+        wipeWorkspace();
+        setWorkspaceReady(true);
+      }
+    } else if (prev.startsWith("guest:") && workspaceOwner.startsWith("user:")) {
+      // Logged in: the file they were working on comes with them (e.g. to finish a download).
+      transferPDFInDB(prev, workspaceOwner).catch(err => console.error("Failed to keep saved PDF", err));
+      setWorkspaceReady(true);
+    } else {
+      // Logged out, session ended, or a different account: nothing of the previous user stays.
+      wipeWorkspace();
+      setWorkspaceReady(true);
+    }
+  }, [workspaceOwner]);
+
+  // Save the workspace for its owner (not before it has been restored, or the defaults would overwrite it).
+  useEffect(() => {
+    if (!workspaceReady || !ownerRef.current) return;
+    writeWorkspace(ownerRef.current, config, pdfMetadata);
+  }, [workspaceReady, config, pdfMetadata, workspaceOwner]);
+
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [isPlanModalOpen, setIsPlanModalOpen] = useState(false);
@@ -403,7 +466,8 @@ export default function App() {
             }
 
             setPdfFileBytes(bytes);
-            savePDFToDB(bytes);
+            const owner = ownerRef.current;
+            if (owner) savePDFToDB(bytes, owner).catch(err => console.error("Failed to save PDF", err));
             setPdfMetadata({
               name: file.name,
               size: file.size,
@@ -662,7 +726,7 @@ export default function App() {
     setPdfFileBytes(null);
     setPdfMetadata(null);
     setCompileSuccessText(null);
-    savePDFToDB(null);
+    clearPDFFromDB().catch(err => console.error("Failed to clear saved PDF", err));
   };
 
   // Dynamic on-render plate sheet arrays

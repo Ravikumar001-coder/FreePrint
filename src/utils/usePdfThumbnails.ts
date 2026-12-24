@@ -1,9 +1,12 @@
 import { useState, useEffect } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 
-// Set up the worker for pdfjs-dist
-// Using unpkg CDN to ensure it works regardless of Vite config issues with dynamic worker imports
-pdfjsLib.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+// The worker ships with the app (Vite emits it as an asset and gives us its URL), so it always
+// matches the installed pdfjs version and works offline and on http. It used to be loaded from
+// "//unpkg.com/...", which fails on http (and depends on a third-party CDN on https).
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export function usePdfThumbnails(pdfFileBytes: ArrayBuffer | null) {
   const [thumbnails, setThumbnails] = useState<string[]>([]);

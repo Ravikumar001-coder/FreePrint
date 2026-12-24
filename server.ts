@@ -123,15 +123,28 @@ function validatePassword(password: string): { valid: boolean; message: string }
 const isFreeSubscription = (sid?: string | null) => !sid || sid === 'free' || sid === 'plan-free';
 
 // ── Email normalisation ────────────────────────────────────────────────────
-// Emails are stored lower-case. Lookups fall back to the address as typed so
-// accounts created before normalisation (mixed-case rows) can still log in.
+// New emails are stored lower-case. Lookups are case-insensitive so accounts created
+// before normalisation (mixed-case rows) still match, whatever case the client sends.
 const normalizeEmail = (email: unknown): string => (typeof email === 'string' ? email.trim().toLowerCase() : '');
+
+/** All users whose email equals `email` ignoring case (more than one only for legacy duplicates). */
+async function findUserIdsByEmailInsensitive(email: string): Promise<string[]> {
+  const rows = await prisma.$queryRaw<{ user_id: string }[]>`SELECT user_id FROM "User" WHERE lower(email) = ${email} LIMIT 5`;
+  return rows.map(r => r.user_id);
+}
+
 async function findUserByEmail(rawEmail: unknown, include?: any): Promise<any> {
   const email = normalizeEmail(rawEmail);
   if (!email) return null;
-  const user = await prisma.user.findUnique({ where: { email }, ...(include && { include }) });
-  if (user || typeof rawEmail !== 'string' || rawEmail.trim() === email) return user;
-  return prisma.user.findUnique({ where: { email: rawEmail.trim() }, ...(include && { include }) });
+  const exact = await prisma.user.findUnique({ where: { email }, ...(include && { include }) });
+  if (exact) return exact;
+  const ids = await findUserIdsByEmailInsensitive(email);
+  // Legacy rows that differ only by case are ambiguous: refuse rather than guess which account to open.
+  if (ids.length !== 1) {
+    if (ids.length > 1) console.warn(`[AUTH] ${ids.length} accounts share an email ignoring case; manual merge required.`);
+    return null;
+  }
+  return prisma.user.findUnique({ where: { user_id: ids[0] }, ...(include && { include }) });
 }
 
 // Compared against when an email has no password, so unknown and known emails take the same time.
@@ -182,11 +195,17 @@ const authenticateToken = (req: any, res: any, next: any) => {
     try {
       const user = await prisma.user.findUnique({
         where: { user_id: decodedUser.id },
-        select: { user_id: true, email: true, status: true, role_id: true }
+        select: { user_id: true, email: true, status: true, role_id: true, email_verified_at: true }
       });
       
       if (!user) {
         return res.status(401).json({ error: "Unauthorized: User not found" });
+      }
+
+      // Tokens issued before the account was taken over by a verified Google sign-in are revoked.
+      if (user.email_verified_at && typeof decodedUser.iat === 'number' &&
+          decodedUser.iat < Math.floor(user.email_verified_at.getTime() / 1000)) {
+        return res.status(403).json({ error: "Forbidden: Invalid or Expired Token" });
       }
       
       if (user.status === 'suspended' || user.status === 'banned') {
@@ -281,7 +300,7 @@ app.post('/api/auth/register', async (req, res) => {
     const pwCheck = validatePassword(password);
     if (!pwCheck.valid) return res.status(400).json({ error: pwCheck.message });
 
-    const existingUser = await findUserByEmail(req.body.email);
+    const existingUser = (await findUserIdsByEmailInsensitive(email)).length > 0;
     if (existingUser) return res.status(400).json({ error: "This email is already registered. Try logging in instead." });
 
     // bcrypt cost factor 12 (FR-AUTH-003)
@@ -409,6 +428,31 @@ app.post('/api/auth/google', async (req, res) => {
     const email = normalizeEmail(payload.email);
     let user = await findUserByEmail(payload.email, { role: true });
 
+    if (user && user.oauth_provider_id && user.oauth_provider_id !== sub) {
+      // The email is already linked to a different Google identity.
+      return res.status(409).json({ error: "This email is linked to a different Google account." });
+    }
+
+    if (user && !user.oauth_provider_id) {
+      // Linking Google to an existing local account. Registration never verified that email, so
+      // whoever set the local password may not own the address (account pre-hijacking). Google has
+      // now proven ownership: drop the unverified password and revoke every token issued before now
+      // (authenticateToken rejects tokens older than email_verified_at). Signing the new token below
+      // happens after this, so it stays valid.
+      user = await prisma.user.update({
+        where: { user_id: user.user_id },
+        data: {
+          oauth_provider_id: sub,
+          auth_provider: 'google',
+          email_verified: true,
+          email_verified_at: new Date(),
+          ...(!user.email_verified && { password_hash: null }),
+          ...(!user.avatar_url && picture && { avatar_url: picture }),
+        },
+        include: { role: true },
+      });
+    }
+
     if (!user) {
       const userRole = await prisma.role.findFirst({ where: { role_slug: 'student' } });
       const roleId = userRole ? userRole.role_id : undefined;
@@ -422,6 +466,7 @@ app.post('/api/auth/google', async (req, res) => {
           auth_provider: 'google',
           oauth_provider_id: sub,
           email_verified: true,
+          email_verified_at: new Date(),
           status: 'active',
           role_id: roleId as string
         },
@@ -1719,6 +1764,20 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
 
     if (plan.price_monthly > 0 && !coupon_code) {
       return res.status(402).json({ error: "Payment required. Stripe integration is pending. Please use a voucher code." });
+    }
+
+    // Until real payments exist, a paid plan can only be unlocked by a voucher that brings its price to 0.
+    // (Credits-only or partial-discount vouchers used to unlock any paid plan.)
+    if (plan.price_monthly > 0 && coupon_code) {
+      const c = await prisma.coupon.findUnique({ where: { code: coupon_code } });
+      const priceAfter = !c ? plan.price_monthly
+        : c.discount_type === 'free' ? 0
+        : c.discount_type === 'percent' ? plan.price_monthly * (1 - Math.min(100, Math.max(0, c.discount_value)) / 100)
+        : c.discount_type === 'fixed' ? Math.max(0, plan.price_monthly - Math.max(0, c.discount_value))
+        : plan.price_monthly;
+      if (c && priceAfter > 0) {
+        return res.status(402).json({ error: "This voucher doesn't fully cover this plan, and online payment isn't available yet." });
+      }
     }
 
     let discountApplied = false;

@@ -781,5 +781,11 @@ test.describe('FR-SUB: Plan selection', () => {
     // Paid plans still require payment or a voucher.
     const paid = await request.post('/api/subscriptions/select', { headers, data: { plan_id: 'pro' } });
     expect(paid.status()).toBe(402);
+
+    // A partial-discount voucher must not unlock a paid plan.
+    const partial = await request.post('/api/subscriptions/select', { headers, data: { plan_id: 'pro', coupon_code: 'HALFOFF' } });
+    expect(partial.status()).toBe(402);
+    const after = await (await request.get('/api/auth/me', { headers })).json();
+    expect(after.subscription_id).toBe('free');
   });
 });

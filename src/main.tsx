@@ -3,11 +3,12 @@ import {createRoot} from 'react-dom/client';
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import App from './App.tsx';
+import AuthModal from './components/AuthModal';
+import { AuthProvider } from './auth/AuthContext';
+import { ToastProvider } from './components/ui/toast';
+import { GOOGLE_CLIENT_ID } from './auth/config';
 import { NotFound, Illustration } from './components/ui/not-found';
 import './index.css';
-
-// @ts-ignore
-const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || 'dummy_client_id';
 
 function NotFoundPage() {
   return (
@@ -25,13 +26,19 @@ function NotFoundPage() {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
-      <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<App />} />
-          <Route path="*" element={<NotFoundPage />} />
-        </Routes>
-      </BrowserRouter>
+    {/* The Google button is hidden when no client id is configured; the provider still needs a value. */}
+    <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID || 'google-signin-not-configured'}>
+      <ToastProvider>
+        <AuthProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/" element={<App />} />
+              <Route path="*" element={<NotFoundPage />} />
+            </Routes>
+          </BrowserRouter>
+          <AuthModal />
+        </AuthProvider>
+      </ToastProvider>
     </GoogleOAuthProvider>
   </StrictMode>,
 );

@@ -118,6 +118,25 @@ function validatePassword(password: string): { valid: boolean; message: string }
   return { valid: true, message: "OK" };
 }
 
+// ── Plan helpers ────────────────────────────────────────────────────────────
+// user.subscription_id holds a plan SLUG ('free', 'pro', 'elite', ...); older rows may use 'plan-<slug>'.
+const isFreeSubscription = (sid?: string | null) => !sid || sid === 'free' || sid === 'plan-free';
+
+// ── Email normalisation ────────────────────────────────────────────────────
+// Emails are stored lower-case. Lookups fall back to the address as typed so
+// accounts created before normalisation (mixed-case rows) can still log in.
+const normalizeEmail = (email: unknown): string => (typeof email === 'string' ? email.trim().toLowerCase() : '');
+async function findUserByEmail(rawEmail: unknown, include?: any): Promise<any> {
+  const email = normalizeEmail(rawEmail);
+  if (!email) return null;
+  const user = await prisma.user.findUnique({ where: { email }, ...(include && { include }) });
+  if (user || typeof rawEmail !== 'string' || rawEmail.trim() === email) return user;
+  return prisma.user.findUnique({ where: { email: rawEmail.trim() }, ...(include && { include }) });
+}
+
+// Compared against when an email has no password, so unknown and known emails take the same time.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('timing-equaliser-not-a-real-password', 12);
+
 // ── In-Memory Account Lockout Tracker (FR-AUTH-002) ────────────────────────
 // Key: email, Value: { attempts, lockedUntil }
 const loginAttemptTracker = new Map<string, { attempts: number; lockedUntil: number }>();
@@ -253,15 +272,17 @@ async function writeAuditLog(opts: {
 // POST /api/auth/register — FR-AUTH-001
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { name, email, password } = req.body;
+    const { name, password } = req.body;
+    const email = normalizeEmail(req.body.email);
     if (!name || !email || !password) return res.status(400).json({ error: "Missing fields" });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: "Please enter a valid email address." });
 
     // Password complexity validation (FR-AUTH-001)
     const pwCheck = validatePassword(password);
     if (!pwCheck.valid) return res.status(400).json({ error: pwCheck.message });
 
-    const existingUser = await prisma.user.findUnique({ where: { email } });
-    if (existingUser) return res.status(400).json({ error: "Email already registered" });
+    const existingUser = await findUserByEmail(req.body.email);
+    if (existingUser) return res.status(400).json({ error: "This email is already registered. Try logging in instead." });
 
     // bcrypt cost factor 12 (FR-AUTH-003)
     const hashedPassword = await bcrypt.hash(password, 12);
@@ -292,7 +313,8 @@ app.post('/api/auth/register', async (req, res) => {
 // POST /api/auth/login — FR-AUTH-002 with lockout
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { password } = req.body;
+    const email = normalizeEmail(req.body.email);
     if (!email || !password) return res.status(400).json({ error: "Missing credentials" });
 
     // Check account lockout (FR-AUTH-002)
@@ -301,28 +323,29 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(429).json({ error: lockStatus.message });
     }
 
-    const user = await prisma.user.findUnique({
-      where: { email },
-      include: { role: true }
-    });
-    if (!user || !user.password_hash) {
-      recordFailedLogin(email);
-      return res.status(400).json({ error: "Invalid credentials" });
-    }
-
-    // Check if user is suspended or banned
-    if (user.status === 'suspended' || user.status === 'banned') {
-      return res.status(403).json({ error: "Account suspended. Please contact support." });
-    }
-
-    const validPassword = await bcrypt.compare(password, user.password_hash);
-    if (!validPassword) {
+    // Same response for unknown email and wrong password, so the endpoint can't be used to discover accounts.
+    const rejectCredentials = () => {
       recordFailedLogin(email);
       const record = loginAttemptTracker.get(email);
       const remaining = MAX_LOGIN_ATTEMPTS - (record?.attempts || 0);
       return res.status(400).json({
         error: `Invalid credentials. ${remaining > 0 ? `${remaining} attempt(s) remaining before lockout.` : 'Account locked for 15 minutes.'}`
       });
+    };
+
+    const user = await findUserByEmail(req.body.email, { role: true });
+    if (!user || !user.password_hash) {
+      // Google-only accounts have no password; still hash-compare to keep timing uniform.
+      await bcrypt.compare(String(password), DUMMY_PASSWORD_HASH);
+      return rejectCredentials();
+    }
+
+    const validPassword = await bcrypt.compare(password, user.password_hash);
+    if (!validPassword) return rejectCredentials();
+
+    // Only reveal account status to someone who proved the password.
+    if (user.status === 'suspended' || user.status === 'banned') {
+      return res.status(403).json({ error: "Account suspended. Please contact support." });
     }
 
     // Successful login — clear lockout
@@ -364,6 +387,9 @@ app.post('/api/auth/google', async (req, res) => {
   try {
     const { credential } = req.body;
     if (!credential) return res.status(400).json({ error: "Missing Google credential" });
+    if (!GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID === 'dummy_client_id') {
+      return res.status(503).json({ error: "Google sign-in is not configured on this server." });
+    }
 
     const ticket = await googleClient.verifyIdToken({
       idToken: credential,
@@ -374,12 +400,14 @@ app.post('/api/auth/google', async (req, res) => {
     if (!payload || !payload.email) {
       return res.status(400).json({ error: "Invalid Google payload" });
     }
+    // An unverified Google email must not be linked to an existing account with that address.
+    if (payload.email_verified === false) {
+      return res.status(400).json({ error: "Your Google email address isn't verified. Verify it with Google, or sign up with email and password." });
+    }
 
-    const { email, name, sub, picture } = payload;
-    let user = await prisma.user.findUnique({
-      where: { email },
-      include: { role: true }
-    });
+    const { name, sub, picture } = payload;
+    const email = normalizeEmail(payload.email);
+    let user = await findUserByEmail(payload.email, { role: true });
 
     if (!user) {
       const userRole = await prisma.role.findFirst({ where: { role_slug: 'student' } });
@@ -410,7 +438,7 @@ app.post('/api/auth/google', async (req, res) => {
         });
       }
       user = await prisma.user.update({
-        where: { email },
+        where: { user_id: user!.user_id },
         data: { role_id: adminRole.role_id },
         include: { role: true }
       }) as any;
@@ -425,8 +453,12 @@ app.post('/api/auth/google', async (req, res) => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { password_hash: _, ...userWithoutPassword } = user!;
     res.json({ user: userWithoutPassword, token });
-  } catch (error) {
+  } catch (error: any) {
     console.error("Google Auth Error:", error);
+    // verifyIdToken throws for expired/forged/wrong-audience tokens: that's a client error, not a 500.
+    if (/token|audience|signature|expired|jwt/i.test(error?.message || '')) {
+      return res.status(401).json({ error: "Google sign-in expired or was rejected. Please try again." });
+    }
     res.status(500).json({ error: "Google authentication failed" });
   }
 });
@@ -559,10 +591,10 @@ app.put('/api/users/me/password', authenticateToken, async (req: any, res: any) 
 // POST /api/auth/forgot-password — FR-AUTH-003
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "Email is required" });
 
-    const user = await prisma.user.findUnique({ where: { email } });
+    const user = await findUserByEmail(req.body.email);
 
     // Always return 200 to prevent email enumeration
     if (!user || !user.password_hash) {
@@ -571,11 +603,17 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 
     const token = crypto.randomBytes(32).toString('hex');
     const expires = Date.now() + 60 * 60 * 1000; // 1 hour
-    passwordResetTokens.set(token, { email, expires });
+    passwordResetTokens.set(token, { email: user.email, expires });
 
-    // In production, send email. In dev, log to console.
-    console.log(`\n[PASSWORD RESET] Token for ${email}:`);
-    console.log(`  → POST /api/auth/reset-password  { token: "${token}", new_password: "..." }\n`);
+    // TODO: send `resetLink` by email. No mail provider is configured yet, so in
+    // development the link is logged (and the token returned below). Reset tokens are
+    // never written to production logs: anyone with log access could take over accounts.
+    const resetLink = `${req.protocol}://${req.get('host')}/?reset_token=${token}`;
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`\n[PASSWORD RESET] Link for ${user.email}:\n  → ${resetLink}\n`);
+    } else {
+      console.warn(`[PASSWORD RESET] Reset requested for a registered account, but no email provider is configured.`);
+    }
 
     res.json({
       message: "If that email is registered, a reset link has been sent.",
@@ -616,7 +654,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     });
 
     passwordResetTokens.delete(token);
-    clearLoginAttempts(record.email); // clear any lockout
+    clearLoginAttempts(normalizeEmail(record.email)); // clear any lockout
     res.json({ success: true, message: "Password reset successfully. You can now log in." });
   } catch (error) {
     console.error(error);
@@ -1296,7 +1334,7 @@ app.post('/api/presets', authenticateToken, async (req: any, res: any) => {
 
     // Get user subscription to check plan
     const user = await prisma.user.findUnique({ where: { user_id: req.user.id } });
-    const isPro = user?.subscription_id && user.subscription_id !== 'plan-free';
+    const isPro = !isFreeSubscription(user?.subscription_id);
 
     if (!isPro && existingCount >= FREE_PLAN_PRESET_LIMIT) {
       return res.status(403).json({
@@ -1665,7 +1703,8 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
     const { plan_id, coupon_code } = req.body;
     if (!plan_id) return res.status(400).json({ error: "plan_id is required" });
 
-    const plan = await prisma.subscriptionPlan.findUnique({ where: { plan_id } });
+    // The client sends the plan slug; accept the uuid too for older clients.
+    const plan = await prisma.subscriptionPlan.findFirst({ where: { OR: [{ plan_slug: plan_id }, { plan_id }] } });
     if (!plan || !plan.is_active) {
       return res.status(404).json({ error: "Subscription plan not found or inactive" });
     }
@@ -1674,7 +1713,7 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
     if (!user) return res.status(404).json({ error: "User not found" });
 
     const isAdmin = user.role?.role_slug === 'admin' || user.role?.role_slug === 'superadmin';
-    if (!isAdmin && user.subscription_id && user.subscription_id !== 'plan-free') {
+    if (!isAdmin && !isFreeSubscription(user.subscription_id)) {
       return res.status(403).json({ error: "Your plan is managed by an administrator. Please contact support to change it." });
     }
 
@@ -1719,7 +1758,7 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
 
     const updatedUser = await prisma.user.update({
       where: { user_id: req.user.id },
-      data: { subscription_id: plan.plan_id }
+      data: { subscription_id: plan.plan_slug } // every other lookup uses the slug
     });
 
     await writeAuditLog({
@@ -1728,7 +1767,7 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
       action_category: 'commerce',
       table_name: 'User',
       record_id: req.user.id,
-      new_values: { subscription_id: plan.plan_id, coupon_used: coupon_code || null },
+      new_values: { subscription_id: plan.plan_slug, coupon_used: coupon_code || null },
       severity: 'info',
       api_endpoint: '/api/subscriptions/select',
       http_method: 'POST',

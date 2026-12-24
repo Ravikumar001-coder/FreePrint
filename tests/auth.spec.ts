@@ -32,11 +32,118 @@ test.describe('Authentication Flow', () => {
     await expect(page.locator('text=Create Account')).toBeHidden();
     
     // The "Logout" button should be visible in the header
-    await expect(page.locator('text=Logout')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
     
     // The user should now be authenticated and be able to see their stats panel or normal dashboard
     // Check if the auth token is present in localStorage
     const token = await page.evaluate(() => localStorage.getItem('imposer_token'));
     expect(token).toBeTruthy();
+  });
+});
+
+test.describe('Auth modal UX & session', () => {
+  const password = 'Password123!';
+  const newEmail = () => `pw_auth_${Math.random().toString(36).substring(2, 8)}@example.com`;
+
+  test('modal: autofocus, inline validation, show/hide password, Escape and backdrop close', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    const dialog = page.getByRole('dialog', { name: 'Welcome Back' });
+    await expect(dialog).toBeVisible();
+    await expect(page.locator('input[placeholder="Email Address"]')).toBeFocused();
+
+    // Inline validation, no request sent
+    await page.fill('input[placeholder="Email Address"]', 'not-an-email');
+    await page.fill('input[placeholder="Password"]', 'short');
+    await page.click('button[type="submit"]');
+    await expect(dialog.getByText('Enter a valid email address')).toBeVisible();
+    await expect(dialog.getByText('at least 8 characters')).toBeVisible();
+
+    // Show / hide password
+    const pw = page.locator('input[placeholder="Password"]');
+    await expect(pw).toHaveAttribute('type', 'password');
+    await page.getByRole('button', { name: 'Show password' }).click();
+    await expect(pw).toHaveAttribute('type', 'text');
+    await page.getByRole('button', { name: 'Hide password' }).click();
+    await expect(pw).toHaveAttribute('type', 'password');
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    await expect(dialog).toBeVisible();
+    await page.mouse.click(5, 5); // backdrop
+    await expect(dialog).toBeHidden();
+  });
+
+  test('wrong password shows a friendly inline error', async ({ page, request }) => {
+    const email = newEmail();
+    await request.post('/api/auth/register', { data: { name: 'Wrong Pw', email, password } });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    await page.fill('input[placeholder="Email Address"]', email);
+    await page.fill('input[placeholder="Password"]', 'Wrongpass1!');
+    await page.click('button[type="submit"]');
+    await expect(page.getByRole('dialog').getByRole('alert')).toContainText('Incorrect email or password');
+  });
+
+  test('session survives reload; logout clears tier and session', async ({ page, request }) => {
+    const email = newEmail();
+    await request.post('/api/auth/register', { data: { name: 'Reload User', email, password } });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    await page.fill('input[placeholder="Email Address"]', email.toUpperCase()); // emails are case-insensitive
+    await page.fill('input[placeholder="Password"]', password);
+    await page.click('button[type="submit"]');
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Account menu' }).click();
+    await page.getByRole('button', { name: 'Logout' }).click();
+    await expect(page.getByRole('button', { name: 'Login', exact: true }).first()).toBeVisible();
+    await expect(page.getByText('VIEW PLANS')).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem('imposer_token'))).toBeNull();
+    expect(await page.evaluate(() => localStorage.getItem('imposer_current_plan_id'))).toBeNull();
+    await expect(page.getByRole('button', { name: 'Log in to redeem vouchers' })).toBeVisible();
+  });
+
+  test('forgot password → reset → log in with new password', async ({ page, request }) => {
+    const email = newEmail();
+    await request.post('/api/auth/register', { data: { name: 'Reset User', email, password } });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    await page.click('text=Forgot your password?');
+    await page.fill('input[placeholder="Email Address"]', email);
+    await page.click('button:has-text("Send Reset Link")');
+    // Dev server returns the token, so the modal moves to the "set new password" step pre-filled.
+    await expect(page.getByRole('dialog', { name: 'Set New Password' })).toBeVisible();
+    await page.fill('input[placeholder="New Password"]', 'NewPassword456!');
+    await page.click('button:has-text("Update Password")');
+    await expect(page.getByRole('dialog', { name: 'Welcome Back' })).toBeVisible();
+    await page.fill('input[placeholder="Email Address"]', email);
+    await page.fill('input[placeholder="Password"]', 'NewPassword456!');
+    await page.click('button[type="submit"]');
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+  });
+
+  test('protected download opens login and resumes after login', async ({ page, request }) => {
+    const email = newEmail();
+    await request.post('/api/auth/register', { data: { name: 'Resume User', email, password } });
+    // A fresh account may lack credits for the export; the server's alert is expected and dismissed.
+    page.on('dialog', d => d.dismiss().catch(() => {}));
+    await page.goto('/');
+    await page.getByRole('button', { name: /Download/ }).first().click();
+    await expect(page.getByText('Log in to download your imposed PDF.')).toBeVisible();
+    // The resumed action must reach the backend job check without re-opening the login modal.
+    const track = page.waitForRequest(req => req.url().endsWith('/api/jobs/track') && req.method() === 'POST');
+    await page.fill('input[placeholder="Email Address"]', email);
+    await page.fill('input[placeholder="Password"]', password);
+    await page.click('button[type="submit"]');
+    const req = await track;
+    expect(req.headers()['authorization']).toMatch(/^Bearer /);
+    await req.response();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
   });
 });

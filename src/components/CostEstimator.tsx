@@ -18,6 +18,7 @@ import {
   AlertCircle
 } from "lucide-react";
 import { ImpositionConfig, SubscriptionPlan, CouponCode } from "../types";
+import { useAuth, readJson } from "../auth/AuthContext";
 
 interface CostEstimatorProps {
   originalPageCount: number;
@@ -47,6 +48,7 @@ export default function CostEstimator({
   userStats
 }: CostEstimatorProps) {
   const { costPerSheet, duplexDiscount } = config.cost;
+  const { isAuthenticated, authFetch, openAuthModal } = useAuth();
 
   const fallbackPlan: SubscriptionPlan = {
     id: "free",
@@ -127,27 +129,27 @@ export default function CostEstimator({
       return;
     }
 
-    try {
-      const token = localStorage.getItem('imposer_token');
-      const headers: any = {};
-      if (token) headers['Authorization'] = `Bearer ${token}`;
+    if (!isAuthenticated) {
+      openAuthModal({ reason: "Log in to redeem vouchers." });
+      return;
+    }
 
-      const res = await fetch(`/api/coupons/${cleanInput}`, { headers });
+    try {
+      const res = await authFetch(`/api/coupons/${encodeURIComponent(cleanInput)}`);
       if (!res.ok) {
-        const data = await res.json();
+        const data = await readJson(res);
         setCouponError(data.error || "Invalid promo code.");
         return;
       }
-      const matched = await res.json();
+      const matched = await readJson(res);
       
       let successMsg = `Coupon "${cleanInput}" successfully applied!`;
 
       if (matched.free_credits && matched.free_credits > 0) {
-        const redeemRes = await fetch(`/api/coupons/${cleanInput}/redeem`, {
+        const redeemRes = await authFetch(`/api/coupons/${encodeURIComponent(cleanInput)}/redeem`, {
           method: "POST",
-          headers: { "Authorization": `Bearer ${localStorage.getItem('imposer_token')}` }
         });
-        const redeemData = await redeemRes.json();
+        const redeemData = await readJson(redeemRes);
         if (redeemRes.ok) {
            successMsg = redeemData.message;
            // Dispatch a custom event so the header/wallet can update its balance
@@ -290,13 +292,17 @@ export default function CostEstimator({
               <X size={14} />
             </button>
           </div>
-        ) : !currentUser ? (
-          <div className="bg-slate-100 border border-slate-200 rounded-lg p-3 text-center">
-            <p className="text-xs text-slate-500 font-medium flex items-center justify-center gap-1.5">
+        ) : !isAuthenticated ? (
+          <button
+            type="button"
+            onClick={() => openAuthModal({ reason: "Log in to redeem vouchers." })}
+            className="w-full bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg p-3 text-center transition-colors cursor-pointer"
+          >
+            <span className="text-xs text-slate-600 font-semibold flex items-center justify-center gap-1.5">
               <ShieldAlert size={14} className="text-slate-400" />
-              Please login to redeem vouchers
-            </p>
-          </div>
+              Log in to redeem vouchers
+            </span>
+          </button>
         ) : (
           <form onSubmit={handleApplyCouponCode} className="flex gap-2">
             <div className="flex-1 relative">

@@ -24,6 +24,7 @@ import {
   Lock
 } from "lucide-react";
 import { ImpositionConfig, PresetMode, PagesPerSheet, MarginOption, DuplexMode, PaperSize } from "../types";
+import { useAuth, readJson } from "../auth/AuthContext";
 
 interface ControlPanelProps {
   config: ImpositionConfig;
@@ -83,6 +84,7 @@ export default function ControlPanel({
   onApplyPreset,
   isFreePlan,
 }: ControlPanelProps) {
+  const { isAuthenticated, authFetch, openAuthModal } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -138,21 +140,25 @@ export default function ControlPanel({
     }
     
     if (fileNameLower.match(/\.(docx|pptx)$/)) {
+      if (!isAuthenticated) {
+        setErrorText("Log in to convert Word or PowerPoint files to PDF.");
+        openAuthModal({ reason: "Log in to convert Word or PowerPoint files to PDF." });
+        return;
+      }
       try {
         setErrorText("Converting document to PDF... Please wait.");
         
         const formData = new FormData();
         formData.append('file', file);
         
-        const token = localStorage.getItem('token');
-        const res = await fetch('http://localhost:3000/api/convert', {
+        // Relative URL + the session token (previously a hard-coded localhost URL and the wrong storage key).
+        const res = await authFetch('/api/convert', {
           method: 'POST',
-          headers: token ? { 'Authorization': `Bearer ${token}` } : {},
           body: formData
         });
         
         if (!res.ok) {
-          const errorData = await res.json().catch(() => ({}));
+          const errorData = await readJson(res);
           throw new Error(errorData.error || "Failed to convert document.");
         }
         

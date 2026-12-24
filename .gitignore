@@ -20,3 +20,6 @@ Doc/
 *.sqlite3
 *.db-journal
 prisma/*.db
+# Playwright output
+test-results/
+playwright-report/

@@ -37,7 +37,7 @@ async function loginViaUI(page: Page, email: string, password: string) {
   await page.fill('input[placeholder="Email Address"]', email);
   await page.fill('input[placeholder="Password"]', password);
   await page.click('button:has-text("Sign Up")');
-  await expect(page.getByRole('button', { name: 'Logout' })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible({ timeout: 10000 });
 }
 
 /** Login via UI with an EXISTING account (opens modal in login mode) */
@@ -48,7 +48,7 @@ async function loginExistingViaUI(page: Page, email: string, password: string) {
   await page.fill('input[placeholder="Password"]', password);
   // Submit via Enter — works regardless of exact button label
   await page.locator('input[placeholder="Password"]').press('Enter');
-  await expect(page.getByRole('button', { name: 'Logout' })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible({ timeout: 10000 });
 }
 
 // ─── FR-AUTH: Authentication ──────────────────────────────────────────────────
@@ -117,17 +117,18 @@ test.describe('FR-AUTH: Authentication Requirements', () => {
   test('FR-AUTH | UI — Register and login shows Logout button', async ({ page }) => {
     const email = `ui_reg_${rand()}@playwright.test`;
     await loginViaUI(page, email, 'TestPass123!');
-    await expect(page.getByRole('button', { name: 'Logout' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
   });
 
   test('FR-AUTH | UI — Login with existing account', async ({ page }) => {
     await loginExistingViaUI(page, sharedEmail, sharedPassword);
-    await expect(page.getByRole('button', { name: 'Logout' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
   });
 
   test('FR-AUTH | UI — Logout clears session', async ({ page }) => {
     const email = `logout_${rand()}@playwright.test`;
     await loginViaUI(page, email, 'TestPass123!');
+    await page.getByRole('button', { name: 'Account menu' }).click();
     await page.getByRole('button', { name: 'Logout' }).click();
     await expect(page.locator('text=Login').first()).toBeVisible({ timeout: 5000 });
   });
@@ -477,7 +478,7 @@ test.describe('FR-PROC: PDF Processing Engine', () => {
 
   test('FR-PROC | Compile button requires login — opens auth modal', async ({ page }) => {
     await page.goto('/');
-    await page.click('text=Compile & Download PDF');
+    await page.getByRole('button', { name: /^Download/ }).click();
     await expect(page.locator('text=Welcome Back')).toBeVisible({ timeout: 5000 });
   });
 });
@@ -726,9 +727,14 @@ test.describe('UI Integration', () => {
   });
 
   test('UI | Tab navigation — switch to Admin Console', async ({ page }) => {
+    // A cached user alone is not a session (that was the old desync bug): provide a token + verified profile.
+    await page.route('/api/auth/me', route => route.fulfill({
+      json: { user_id: 'admin-id', email: 'admin@imposify.com', full_name: 'Admin', role: { role_slug: 'admin' }, credit_balance: 1000 },
+    }));
     await page.goto('/');
     await page.evaluate(() => {
-      localStorage.setItem('imposer_user', JSON.stringify({ role: { role_slug: 'admin' } }));
+      localStorage.setItem('imposer_token', 'mock-admin-token');
+      localStorage.setItem('imposer_user', JSON.stringify({ user_id: 'admin-id', email: 'admin@imposify.com', role: { role_slug: 'admin' } }));
     });
     await page.reload();
     
@@ -737,14 +743,43 @@ test.describe('UI Integration', () => {
   });
 
   test('UI | Tab navigation — switch back to Print Studio', async ({ page }) => {
+    // A cached user alone is not a session (that was the old desync bug): provide a token + verified profile.
+    await page.route('/api/auth/me', route => route.fulfill({
+      json: { user_id: 'admin-id', email: 'admin@imposify.com', full_name: 'Admin', role: { role_slug: 'admin' }, credit_balance: 1000 },
+    }));
     await page.goto('/');
     await page.evaluate(() => {
-      localStorage.setItem('imposer_user', JSON.stringify({ role: { role_slug: 'admin' } }));
+      localStorage.setItem('imposer_token', 'mock-admin-token');
+      localStorage.setItem('imposer_user', JSON.stringify({ user_id: 'admin-id', email: 'admin@imposify.com', role: { role_slug: 'admin' } }));
     });
     await page.reload();
 
     await page.click('text=System Admin Console');
     await page.click('text=Revision Print Studio');
     await expect(page.locator('text=Upload Lecture Notes')).toBeVisible();
+  });
+});
+
+// ─── FR-SUB: Plan selection (slug round-trip) ────────────────────────────────
+
+test.describe('FR-SUB: Plan selection', () => {
+  test('FR-SUB | Selecting the free plan by slug stores the slug and can be repeated', async ({ request }) => {
+    const email = `pw_plan_${Math.random().toString(36).substring(2, 8)}@example.com`;
+    const reg = await request.post('/api/auth/register', { data: { name: 'Plan User', email, password: 'Password123!' } });
+    const { token } = await reg.json();
+    const headers = { Authorization: `Bearer ${token}` };
+
+    const first = await request.post('/api/subscriptions/select', { headers, data: { plan_id: 'free' } });
+    expect(first.status()).toBe(200);
+    const me = await (await request.get('/api/auth/me', { headers })).json();
+    expect(me.subscription_id).toBe('free');
+
+    // A free user is not "managed by an administrator" and can select again.
+    const again = await request.post('/api/subscriptions/select', { headers, data: { plan_id: 'free' } });
+    expect(again.status()).toBe(200);
+
+    // Paid plans still require payment or a voucher.
+    const paid = await request.post('/api/subscriptions/select', { headers, data: { plan_id: 'pro' } });
+    expect(paid.status()).toBe(402);
   });
 });

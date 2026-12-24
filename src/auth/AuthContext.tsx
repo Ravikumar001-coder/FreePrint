@@ -1,0 +1,418 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { googleLogout } from "@react-oauth/google";
+import { useToast } from "../components/ui/toast";
+
+/**
+ * Single source of truth for authentication.
+ *
+ * The token and the user live in ONE state object, so they can never
+ * disagree (the old App.tsx kept them in two separate useStates plus a
+ * separately-persisted plan id, which is how the header could show
+ * "Tier: REVISION ELITE" while the rest of the UI thought you were logged out).
+ */
+
+export type AuthMode = "login" | "register" | "forgot-password" | "reset-password";
+
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  full_name?: string | null;
+  username?: string | null;
+  avatar_url?: string | null;
+  subscription_id?: string | null;
+  credit_balance?: number;
+  role?: { role_slug?: string; role_name?: string } | null;
+  [key: string]: any;
+}
+
+interface Session {
+  token: string;
+  user: AuthUser | null; // null only while the user for a stored token is still being fetched
+}
+
+interface AuthModalState {
+  open: boolean;
+  mode: AuthMode;
+  reason?: string;
+  resetToken?: string;
+  /** Changes on every open so the modal can reset its internal form state. */
+  nonce: number;
+}
+
+export interface OpenAuthModalOptions {
+  mode?: AuthMode;
+  /** Short line shown under the title, e.g. why login is needed. */
+  reason?: string;
+  /** Runs once after a successful login/sign-up (the action the user was trying to do). */
+  onSuccess?: () => void;
+}
+
+interface AuthContextValue {
+  user: AuthUser | null;
+  token: string | null;
+  isAuthenticated: boolean;
+  /** True while a stored session is being verified with the server on page load. */
+  isLoading: boolean;
+  /** The user's subscription id/slug, "free" when they have none, null when logged out. */
+  tier: string | null;
+  isAdmin: boolean;
+
+  login: (email: string, password: string) => Promise<void>;
+  register: (name: string, email: string, password: string) => Promise<void>;
+  loginWithGoogle: (credential: string) => Promise<void>;
+  requestPasswordReset: (email: string) => Promise<{ message: string; devResetToken?: string }>;
+  resetPassword: (token: string, newPassword: string) => Promise<string>;
+  logout: (options?: { silent?: boolean }) => void;
+  refreshUser: () => Promise<void>;
+  updateUser: (patch: Partial<AuthUser>) => void;
+  /** fetch() that adds the bearer token and ends the session if the server rejects it. */
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+  authModal: AuthModalState;
+  openAuthModal: (options?: OpenAuthModalOptions) => void;
+  closeAuthModal: () => void;
+}
+
+const TOKEN_KEY = "imposer_token";
+const USER_KEY = "imposer_user";
+/** Old builds persisted the plan separately from the session; it leaked across logouts. */
+const LEGACY_PLAN_KEY = "imposer_current_plan_id";
+
+export const NETWORK_ERROR_MESSAGE = "Can't reach the server. Check your internet connection and try again.";
+
+export class AuthError extends Error {
+  status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "AuthError";
+    this.status = status;
+  }
+}
+
+/** Parse a JSON body without throwing on empty or HTML responses (e.g. a 502 page from the host). */
+export async function readJson(res: Response): Promise<any> {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
+function toAuthError(res: Response, data: any, fallback: string): AuthError {
+  const serverMsg: string | undefined = typeof data?.error === "string" ? data.error : undefined;
+  if (res.status >= 500) {
+    return new AuthError(serverMsg && res.status === 503 ? serverMsg : "Something went wrong on our side. Please try again in a moment.", res.status);
+  }
+  if (res.status === 429) {
+    return new AuthError(serverMsg || "Too many attempts. Please wait a few minutes and try again.", 429);
+  }
+  if (serverMsg && /^Invalid credentials/.test(serverMsg)) {
+    return new AuthError(serverMsg.replace(/^Invalid credentials\.?/, "Incorrect email or password."), res.status);
+  }
+  return new AuthError(serverMsg || fallback, res.status);
+}
+
+async function postJson(url: string, body: unknown, fallback: string): Promise<any> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new AuthError(NETWORK_ERROR_MESSAGE);
+  }
+  const data = await readJson(res);
+  if (!res.ok) throw toAuthError(res, data, fallback);
+  return data;
+}
+
+function readStoredSession(): Session | null {
+  try {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) {
+      // A cached user without a token is a half-session from an older build: drop it.
+      localStorage.removeItem(USER_KEY);
+      return null;
+    }
+    const rawUser = localStorage.getItem(USER_KEY);
+    return { token, user: rawUser ? JSON.parse(rawUser) : null };
+  } catch {
+    return null;
+  }
+}
+
+function persistSession(session: Session | null) {
+  try {
+    if (session) {
+      localStorage.setItem(TOKEN_KEY, session.token);
+      if (session.user) localStorage.setItem(USER_KEY, JSON.stringify(session.user));
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(USER_KEY);
+    }
+  } catch {
+    // Storage can be unavailable (private mode, quota); the in-memory session still works.
+  }
+}
+
+/** Server messages that mean "this token is no longer valid", as opposed to an ordinary 403. */
+const SESSION_REJECTION = /Invalid or Expired Token|Missing Token|User not found|Account suspended/i;
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const toast = useToast();
+  const [session, setSessionState] = useState<Session | null>(readStoredSession);
+  const [isLoading, setIsLoading] = useState<boolean>(() => !!readStoredSession());
+  const [authModal, setAuthModal] = useState<AuthModalState>({ open: false, mode: "login", nonce: 0 });
+
+  // Refs give async callbacks (authFetch, resumed actions) the latest values without re-creating them.
+  const tokenRef = useRef<string | null>(session?.token ?? null);
+  const pendingActionRef = useRef<(() => void) | null>(null);
+  const resumeActionRef = useRef<(() => void) | null>(null);
+
+  const setSession = useCallback((next: Session | null | ((prev: Session | null) => Session | null)) => {
+    setSessionState(prev => {
+      const value = typeof next === "function" ? next(prev) : next;
+      tokenRef.current = value?.token ?? null;
+      persistSession(value);
+      return value;
+    });
+  }, []);
+
+  const clearSession = useCallback(() => {
+    setSession(null);
+    try {
+      localStorage.removeItem(LEGACY_PLAN_KEY);
+    } catch {
+      /* ignore */
+    }
+    try {
+      googleLogout();
+    } catch {
+      /* Google script may not be loaded */
+    }
+  }, [setSession]);
+
+  const openAuthModal = useCallback((options: OpenAuthModalOptions = {}) => {
+    pendingActionRef.current = options.onSuccess ?? null;
+    setAuthModal(prev => ({
+      open: true,
+      mode: options.mode ?? "login",
+      reason: options.reason,
+      resetToken: undefined,
+      nonce: prev.nonce + 1,
+    }));
+  }, []);
+
+  const closeAuthModal = useCallback(() => {
+    pendingActionRef.current = null; // the user dismissed it: don't resume anything later
+    setAuthModal(prev => ({ ...prev, open: false }));
+  }, []);
+
+  const confirmingRef = useRef<Promise<void> | null>(null);
+
+  // An endpoint rejected our token. Confirm with /api/auth/me before ending the session,
+  // so one misbehaving endpoint can't log the user out (and concurrent rejections share one check).
+  const expireSession = useCallback((token: string) => {
+    if (confirmingRef.current) return;
+    confirmingRef.current = fetch("/api/auth/me", { headers: { Authorization: `Bearer ${token}` } })
+      .then(res => {
+        if (token !== tokenRef.current) return;
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          clearSession();
+          toast.info("Your session has expired. Please log in again.");
+          openAuthModal({ reason: "Your session has expired. Please log in again." });
+        }
+      })
+      .catch(() => { /* offline: keep the session */ })
+      .finally(() => { confirmingRef.current = null; });
+  }, [clearSession, openAuthModal, toast]);
+
+  const authFetch = useCallback(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const token = tokenRef.current;
+    const headers = new Headers(init.headers);
+    if (token && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${token}`);
+    const res = await fetch(input, { ...init, headers });
+    if (token && token === tokenRef.current && (res.status === 401 || res.status === 403)) {
+      const data = await readJson(res.clone());
+      if (typeof data?.error === "string" && SESSION_REJECTION.test(data.error)) expireSession(token);
+    }
+    return res;
+  }, [expireSession]);
+
+  const completeAuth = useCallback((token: string, user: AuthUser, message: string) => {
+    try {
+      localStorage.removeItem(LEGACY_PLAN_KEY);
+    } catch {
+      /* ignore */
+    }
+    resumeActionRef.current = pendingActionRef.current;
+    pendingActionRef.current = null;
+    setSession({ token, user });
+    setIsLoading(false);
+    setAuthModal(prev => ({ ...prev, open: false }));
+    toast.success(message);
+  }, [setSession, toast]);
+
+  // Resume the action the user was attempting, after the new session has rendered.
+  useEffect(() => {
+    if (session?.user && resumeActionRef.current) {
+      const action = resumeActionRef.current;
+      resumeActionRef.current = null;
+      action();
+    }
+  }, [session]);
+
+  const firstName = (user: AuthUser) => (user.full_name || user.username || "").split(" ")[0];
+
+  const login = useCallback(async (email: string, password: string) => {
+    const data = await postJson("/api/auth/login", { email, password }, "Login failed. Please try again.");
+    const name = firstName(data.user);
+    completeAuth(data.token, data.user, name ? `Welcome back, ${name}!` : "Welcome back!");
+  }, [completeAuth]);
+
+  const register = useCallback(async (name: string, email: string, password: string) => {
+    const data = await postJson("/api/auth/register", { name, email, password }, "Sign-up failed. Please try again.");
+    completeAuth(data.token, data.user, "Account created. Welcome to DuplexPro!");
+  }, [completeAuth]);
+
+  const loginWithGoogle = useCallback(async (credential: string) => {
+    const data = await postJson("/api/auth/google", { credential }, "Google sign-in failed. Please try again.");
+    const name = firstName(data.user);
+    completeAuth(data.token, data.user, name ? `Signed in with Google. Welcome, ${name}!` : "Signed in with Google.");
+  }, [completeAuth]);
+
+  const requestPasswordReset = useCallback(async (email: string) => {
+    const data = await postJson("/api/auth/forgot-password", { email }, "Couldn't send the reset link. Please try again.");
+    return {
+      message: data.message || "If that email is registered, a reset link has been sent.",
+      devResetToken: data.dev_reset_token as string | undefined,
+    };
+  }, []);
+
+  const resetPassword = useCallback(async (token: string, newPassword: string) => {
+    const data = await postJson("/api/auth/reset-password", { token, new_password: newPassword }, "Couldn't reset your password. Please try again.");
+    return data.message || "Password reset. You can now log in.";
+  }, []);
+
+  const logout = useCallback((options: { silent?: boolean } = {}) => {
+    clearSession();
+    if (!options.silent) toast.info("You've been logged out.");
+  }, [clearSession, toast]);
+
+  const refreshUser = useCallback(async () => {
+    if (!tokenRef.current) return;
+    try {
+      const res = await authFetch("/api/auth/me");
+      if (res.ok) {
+        const user = await readJson(res);
+        const token = tokenRef.current;
+        if (token && user?.user_id) setSession(prev => (prev && prev.token === token ? { token, user } : prev));
+      }
+    } catch (err) {
+      console.warn("Could not refresh user profile", err);
+    }
+  }, [authFetch, setSession]);
+
+  const updateUser = useCallback((patch: Partial<AuthUser>) => {
+    setSession(prev => (prev && prev.user ? { ...prev, user: { ...prev.user, ...patch } } : prev));
+  }, [setSession]);
+
+  // Verify a stored session once on page load (expired token, deleted or banned account).
+  useEffect(() => {
+    const token = tokenRef.current;
+    if (!token) {
+      setIsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    fetch("/api/auth/me", { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal })
+      .then(async res => {
+        if (token !== tokenRef.current) return; // user logged out/in meanwhile
+        if (res.ok) {
+          const user = await readJson(res);
+          if (user?.user_id || user?.email) setSession({ token, user });
+        } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+          clearSession();
+        }
+        // 5xx: keep the cached session; the server may just be waking up.
+      })
+      .catch(err => {
+        if (err?.name !== "AbortError") console.warn("Session check failed; keeping cached session", err);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsLoading(false);
+      });
+    return () => controller.abort();
+  }, [clearSession, setSession]);
+
+  // Keep tabs in sync: logging out (or in) in one tab updates the others.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== TOKEN_KEY && e.key !== null) return;
+      const stored = readStoredSession();
+      setSessionState(stored);
+      tokenRef.current = stored?.token ?? null;
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // Other components announce credit changes (e.g. voucher redemption).
+  useEffect(() => {
+    const onCredits = () => { void refreshUser(); };
+    window.addEventListener("credits_updated", onCredits);
+    return () => window.removeEventListener("credits_updated", onCredits);
+  }, [refreshUser]);
+
+  // Password reset links land on /?reset_token=...
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const resetToken = params.get("reset_token");
+    if (!resetToken) return;
+    params.delete("reset_token");
+    const query = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (query ? `?${query}` : "") + window.location.hash);
+    pendingActionRef.current = null;
+    setAuthModal(prev => ({ open: true, mode: "reset-password", resetToken, nonce: prev.nonce + 1 }));
+  }, []);
+
+  const user = session?.user ?? null;
+  const isAuthenticated = !!session?.token && !!user;
+  const roleSlug = user?.role?.role_slug;
+
+  const value = useMemo<AuthContextValue>(() => ({
+    user: isAuthenticated ? user : null,
+    token: session?.token ?? null,
+    isAuthenticated,
+    isLoading,
+    tier: isAuthenticated ? user?.subscription_id || "free" : null,
+    isAdmin: isAuthenticated && (roleSlug === "admin" || roleSlug === "superadmin"),
+    login,
+    register,
+    loginWithGoogle,
+    requestPasswordReset,
+    resetPassword,
+    logout,
+    refreshUser,
+    updateUser,
+    authFetch,
+    authModal,
+    openAuthModal,
+    closeAuthModal,
+  }), [session, user, isAuthenticated, isLoading, roleSlug, login, register, loginWithGoogle, requestPasswordReset,
+    resetPassword, logout, refreshUser, updateUser, authFetch, authModal, openAuthModal, closeAuthModal]);
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used inside <AuthProvider>");
+  return ctx;
+}

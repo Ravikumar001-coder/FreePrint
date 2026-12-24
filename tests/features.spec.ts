@@ -12,7 +12,7 @@ test.describe('Imposify Core Features', () => {
     await page.fill('input[placeholder="Email Address"]', testEmail);
     await page.fill('input[placeholder="Password"]', 'Password123!');
     await page.click('button:has-text("Sign Up")');
-    await expect(page.locator('text=Logout')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
   };
 
   test('1. Core Feature: Imposition Compilation Flow (Mock Notebook)', async ({ page }) => {

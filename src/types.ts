@@ -95,7 +95,8 @@ export interface AISuggestion {
 }
 
 export interface SubscriptionPlan {
-  id: string;
+  id: string; // plan slug
+  dbId?: string; // database uuid (user.subscription_id may hold either)
   name: string;
   pricePerMonth: number;
   description: string;

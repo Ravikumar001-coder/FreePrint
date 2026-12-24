@@ -33,7 +33,8 @@ import PreviewGrid from "./components/PreviewGrid";
 import CostEstimator from "./components/CostEstimator";
 
 import AdminPanel from "./components/AdminPanel";
-import AuthModal from "./components/AuthModal";
+import UserMenu, { displayNameOf } from "./components/UserMenu";
+import { useAuth, readJson } from "./auth/AuthContext";
 import HistoryPanel from "./components/HistoryPanel";
 import PdfPreview from "./components/PdfPreview";
 import NotificationsPanel from "./components/NotificationsPanel";
@@ -149,23 +150,25 @@ export default function App() {
   // VIEW MODE
   const [viewMode, setViewMode] = useState<"print-designer" | "admin-console">("print-designer");
 
-  // AUTH STATE
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+  // AUTH STATE — single source of truth lives in AuthContext
+  const {
+    user: currentUser,
+    token: authToken,
+    isAuthenticated,
+    isLoading: authLoading,
+    tier,
+    logout,
+    openAuthModal,
+    authFetch,
+    updateUser,
+    refreshUser,
+  } = useAuth();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
-  const [currentUser, setCurrentUser] = useState<any>(() => {
-    try {
-      const saved = localStorage.getItem("imposer_user");
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [authToken, setAuthToken] = useState<string | null>(() => localStorage.getItem("imposer_token") || null);
   const [isPlanModalOpen, setIsPlanModalOpen] = useState(false);
-  const [currentPlanId, setCurrentPlanId] = useState<string>(() => {
-    return localStorage.getItem("imposer_current_plan_id") || "free";
-  });
+  // Derived from the logged-in user's subscription (see effect below). Admins can still
+  // simulate another plan from the Admin Console until their session changes.
+  const [currentPlanId, setCurrentPlanId] = useState<string>("free");
 
   const mobileMenuRef = useRef<HTMLDivElement>(null);
   const mobileMenuToggleRef = useRef<HTMLButtonElement>(null);
@@ -201,60 +204,6 @@ export default function App() {
   // USER STATS
   const [userStats, setUserStats] = useState<{ total_pages_processed: number; total_paper_saved: number } | null>(null);
 
-  useEffect(() => {
-    if (currentUser) {
-      localStorage.setItem("imposer_user", JSON.stringify(currentUser));
-      if (currentUser.subscription_id && currentUser.subscription_id !== currentPlanId) {
-        setCurrentPlanId(currentUser.subscription_id);
-      } else if (currentUser.plan_id && currentUser.plan_id !== currentPlanId) {
-        setCurrentPlanId(currentUser.plan_id);
-      }
-    } else {
-      localStorage.removeItem("imposer_user");
-    }
-  }, [currentUser, currentPlanId]);
-
-  useEffect(() => {
-    if (authToken) {
-      localStorage.setItem("imposer_token", authToken);
-      // Verify token is still valid (e.g. user not banned)
-      fetch('/api/auth/me', {
-        headers: { 'Authorization': `Bearer ${authToken}` }
-      }).then(async res => {
-        if (res.status === 401 || res.status === 403) {
-          // Token invalid or user banned
-          setCurrentUser(null);
-          setAuthToken(null);
-          localStorage.removeItem("imposer_user");
-          localStorage.removeItem("imposer_token");
-        } else if (res.ok) {
-          const user = await res.json();
-          setCurrentUser(user);
-        }
-      }).catch(err => console.error("Token verification failed", err));
-    } else {
-      localStorage.removeItem("imposer_token");
-    }
-  }, [authToken]);
-
-  useEffect(() => {
-    const handleCreditsUpdated = () => {
-      if (authToken) {
-        fetch('/api/auth/me', {
-          headers: { 'Authorization': `Bearer ${authToken}` }
-        }).then(async res => {
-          if (res.ok) {
-            const user = await res.json();
-            setCurrentUser(user);
-          }
-        });
-      }
-    };
-    
-    window.addEventListener("credits_updated", handleCreditsUpdated);
-    return () => window.removeEventListener("credits_updated", handleCreditsUpdated);
-  }, [authToken]);
-
   // SUBSCRIPTION & COUPON STATES
   const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
 
@@ -269,6 +218,7 @@ export default function App() {
             // Map backend schema to frontend interface
             const mappedPlans: SubscriptionPlan[] = data.map((p: any) => ({
               id: p.plan_slug,
+              dbId: p.plan_id,
               name: p.plan_name,
               pricePerMonth: p.price_monthly,
               description: p.description || "",
@@ -304,14 +254,23 @@ export default function App() {
     fetchPlans();
   }, []);
 
+  // Tier always follows the session: the user's subscription when logged in, free otherwise.
+  // (user.subscription_id holds a plan slug for admin-assigned plans and a plan uuid for self-selected ones.)
+  useEffect(() => {
+    if (!tier) {
+      setCurrentPlanId("free");
+      return;
+    }
+    const match = subscriptionPlans.find(p => p.id === tier || p.dbId === tier || `plan-${p.id}` === tier);
+    setCurrentPlanId(match ? match.id : tier.replace(/^plan-/, ""));
+  }, [tier, subscriptionPlans]);
+
   // Fetch User Stats
   useEffect(() => {
     if (authToken) {
       const fetchStats = async () => {
         try {
-          const res = await fetch('/api/users/me/stats', {
-            headers: { 'Authorization': `Bearer ${authToken}` }
-          });
+          const res = await authFetch('/api/users/me/stats');
           if (res.ok) {
             const data = await res.json();
             setUserStats(data);
@@ -324,7 +283,7 @@ export default function App() {
     } else {
       setUserStats(null);
     }
-  }, [authToken]);
+  }, [authToken, authFetch]);
 
   const [couponCodes, setCouponCodes] = useState<CouponCode[]>([]);
 
@@ -341,14 +300,26 @@ export default function App() {
     setIsPlanModalOpen(true);
   };
 
-  // Sync back to local storage
-  // Removed local storage sync for plans since we fetch from DB now.
-
-
-
+  // Drop per-user state when the session ends so nothing leaks to the next user.
   useEffect(() => {
-    localStorage.setItem("imposer_current_plan_id", currentPlanId);
-  }, [currentPlanId]);
+    if (!isAuthenticated) {
+      setAppliedCoupon(null);
+      setSubscriptionCoupon(null);
+      setIsPlanModalOpen(false);
+      setIsMobileMenuOpen(false);
+    }
+  }, [isAuthenticated]);
+
+  const activePlanName = (subscriptionPlans.find(p => p.id === currentPlanId)?.name || "Free").toUpperCase();
+
+  // Plans can only be changed by a logged-in user; guests log in first, then see the plans.
+  const openPlans = () => {
+    if (isAuthenticated) {
+      setIsPlanModalOpen(true);
+    } else {
+      openAuthModal({ reason: "Log in to view and change your subscription plan.", onSuccess: () => setIsPlanModalOpen(true) });
+    }
+  };
 
 
   // Apply printing presets
@@ -618,8 +589,13 @@ export default function App() {
 
   // Compile and Trigger Save or Print of the final Imposed notes PDF document
   const handleCompileProcess = async (action: 'download' | 'print') => {
-    if (!authToken) {
-      setAuthModalOpen(true);
+    if (!isAuthenticated) {
+      // Resume this exact action once the user has logged in (via the ref, so the resumed
+      // call sees the post-login render rather than this stale closure).
+      openAuthModal({
+        reason: action === 'download' ? "Log in to download your imposed PDF." : "Log in to print your imposed PDF.",
+        onSuccess: () => compileRef.current(action),
+      });
       return;
     }
 
@@ -633,12 +609,9 @@ export default function App() {
 
     // Check backend limit and record job
     try {
-      const res = await fetch('/api/jobs/track', {
+      const res = await authFetch('/api/jobs/track', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${authToken}`
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pages_processed: targetPageCount,
           preset: config.preset,
@@ -647,15 +620,17 @@ export default function App() {
           sheets_saved: Math.max(0, targetPageCount - sheets.length)
         })
       });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok) {
-        alert(data.error || 'Failed to authorize job');
+        // A rejected session is handled by authFetch (logs out and reopens the login modal).
+        const sessionRejected = res.status === 401 || /Invalid or Expired Token|Account suspended/i.test(data.error || '');
+        if (!sessionRejected) alert(data.error || 'Failed to authorize job');
         return;
       }
-      
+
       // Update local credit balance
-      if (currentUser && data.remaining_credits !== undefined) {
-        setCurrentUser({ ...currentUser, credit_balance: data.remaining_credits });
+      if (data.remaining_credits !== undefined) {
+        updateUser({ credit_balance: data.remaining_credits });
       }
     } catch (err: any) {
       alert(`Backend check failed: ${err.message}`);
@@ -755,9 +730,7 @@ export default function App() {
       // Refresh User Stats to update global scorecard
       if (authToken) {
         try {
-          const resStats = await fetch('/api/users/me/stats', {
-            headers: { 'Authorization': `Bearer ${authToken}` }
-          });
+          const resStats = await authFetch('/api/users/me/stats');
           if (resStats.ok) {
             setUserStats(await resStats.json());
           }
@@ -773,6 +746,8 @@ export default function App() {
       setImposing(false);
     }
   };
+  const compileRef = useRef(handleCompileProcess);
+  compileRef.current = handleCompileProcess;
 
   // Reset parameters in one click
   const handleReset = () => {
@@ -806,37 +781,36 @@ export default function App() {
 
         {/* Desktop View Action Panel */}
         <div className="hidden sm:flex items-center gap-3 w-auto justify-end">
-          {currentUser ? (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-slate-600 font-medium">Hi, {currentUser.name || currentUser.full_name || currentUser.username}</span>
-              {isAdmin(currentUser) && (
-                <span className="inline-flex items-center gap-1 text-[9px] bg-amber-100 text-amber-700 font-extrabold uppercase px-2 py-0.5 rounded-full font-mono tracking-wider">
-                  <ShieldAlert size={9} />
-                  ADMIN
-                </span>
-              )}
-              {currentUser && (
-                <span className="inline-flex text-[10px] text-amber-700 bg-amber-100 px-2 py-0.5 rounded font-bold">
-                  ⚡ {currentUser?.credit_balance || 0} Credits
-                </span>
-              )}
-              {authToken && <NotificationsPanel authToken={authToken} />}
-              <button onClick={() => { setCurrentUser(null); setAuthToken(null); setViewMode('print-designer'); }} className="text-[10px] text-red-500 hover:text-red-700 font-bold uppercase tracking-wider cursor-pointer">Logout</button>
-            </div>
-          ) : (
-            <button onClick={() => setAuthModalOpen(true)} className="text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer">Login</button>
-          )}
-          <button 
-            onClick={() => setIsPlanModalOpen(true)}
+          {isAuthenticated ? (
+            <span className="inline-flex text-[10px] text-amber-700 bg-amber-100 px-2 py-0.5 rounded font-bold">
+              ⚡ {currentUser?.credit_balance || 0} Credits
+            </span>
+          ) : null}
+          <button
+            onClick={openPlans}
             className="flex items-center gap-2 px-3 py-1 bg-slate-100 hover:bg-slate-200 transition-colors rounded-full text-[10px] font-semibold text-slate-600 font-mono cursor-pointer"
           >
-            Tier: <span className="text-indigo-600 font-bold">{(subscriptionPlans.find(p => p.id === currentPlanId)?.name || "Free").toUpperCase()}</span>
-            {currentUser && (
-              <span className="ml-1 text-[9px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded uppercase tracking-wider font-bold">
-                Change
-              </span>
+            {isAuthenticated ? (
+              <>
+                Tier: <span className="text-indigo-600 font-bold">{activePlanName}</span>
+                <span className="ml-1 text-[9px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded uppercase tracking-wider font-bold">
+                  Change
+                </span>
+              </>
+            ) : (
+              <span className="text-indigo-600 font-bold">VIEW PLANS</span>
             )}
           </button>
+          {isAuthenticated && authToken && <NotificationsPanel authToken={authToken} />}
+          {isAuthenticated ? (
+            <UserMenu planName={activePlanName} onChangePlan={openPlans} />
+          ) : authLoading && authToken ? (
+            <span className="flex items-center gap-1.5 text-xs text-slate-400" aria-live="polite">
+              <Loader2 size={14} className="animate-spin" /> Checking session…
+            </span>
+          ) : (
+            <button onClick={() => openAuthModal()} className="text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 px-3 py-1.5 rounded-lg cursor-pointer">Login</button>
+          )}
           <button
             onClick={handleReset}
             className="flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-950 transition-all bg-slate-100 p-1.5 px-3 rounded-lg border border-slate-200 cursor-pointer text-[11px]"
@@ -848,18 +822,22 @@ export default function App() {
 
         {/* Mobile View Toggle */}
         <div className="flex sm:hidden items-center gap-2">
-          {currentUser && authToken && <NotificationsPanel authToken={authToken} />}
-          {currentUser ? (
-            <button 
+          {isAuthenticated && authToken && <NotificationsPanel authToken={authToken} />}
+          {isAuthenticated ? (
+            <button
               ref={mobileMenuToggleRef}
-              onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} 
+              onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+              aria-expanded={isMobileMenuOpen}
+              aria-label="Account menu"
               className="flex items-center gap-1 p-1.5 bg-slate-100 hover:bg-slate-200 rounded-full text-slate-700 cursor-pointer transition-colors border border-slate-200/60"
             >
               <CircleUser size={18} className="text-indigo-600" />
               {isMobileMenuOpen ? <X size={14} className="text-slate-500 mr-0.5" /> : <ChevronDown size={14} className="text-slate-500 mr-0.5" />}
             </button>
+          ) : authLoading && authToken ? (
+            <Loader2 size={16} className="animate-spin text-slate-400" aria-label="Checking session" />
           ) : (
-            <button onClick={() => setAuthModalOpen(true)} className="text-[10px] font-bold bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-full cursor-pointer">
+            <button onClick={() => openAuthModal()} className="text-[10px] font-bold bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-full cursor-pointer">
               Login
             </button>
           )}
@@ -869,12 +847,13 @@ export default function App() {
       {/* Mobile Dropdown Menu */}
       {isMobileMenuOpen && (
         <div ref={mobileMenuRef} className="sm:hidden bg-white border-b border-slate-200 p-4 flex flex-col gap-3 shadow-xl z-50 absolute w-full left-0 top-[56px] animate-fade-in">
-          {currentUser ? (
+          {isAuthenticated && currentUser ? (
             <div className="flex flex-col gap-3">
               <div className="flex items-center gap-2 border-b border-slate-100 pb-2">
                 <div className="bg-indigo-100 p-2 rounded-full text-indigo-700"><User size={16}/></div>
-                <div className="flex flex-col">
-                  <span className="text-sm text-slate-800 font-bold">{currentUser.name || currentUser.full_name || currentUser.username}</span>
+                <div className="flex flex-col min-w-0">
+                  <span className="text-sm text-slate-800 font-bold truncate">{displayNameOf(currentUser)}</span>
+                  <span className="text-[11px] text-slate-500 truncate">{currentUser.email}</span>
                   {isAdmin(currentUser) && (
                     <span className="text-[9px] text-amber-700 font-bold uppercase tracking-wider mt-0.5">Administrator</span>
                   )}
@@ -885,12 +864,12 @@ export default function App() {
                  <span className="text-xs font-bold text-amber-700">⚡ {currentUser?.credit_balance || 0}</span>
               </div>
               <button 
-                onClick={() => {setIsMobileMenuOpen(false); setIsPlanModalOpen(true);}}
+                onClick={() => {setIsMobileMenuOpen(false); openPlans();}}
                 className="flex w-full justify-between items-center bg-slate-50 hover:bg-slate-100 transition-colors p-2.5 rounded-lg cursor-pointer"
               >
                  <span className="text-xs font-bold text-slate-600">Current Plan</span>
                  <div className="flex items-center gap-2">
-                   <span className="text-xs font-bold text-indigo-600">{(subscriptionPlans.find(p => p.id === currentPlanId)?.name || "Free").toUpperCase()}</span>
+                   <span className="text-xs font-bold text-indigo-600">{activePlanName}</span>
                    <span className="text-[10px] bg-indigo-100 text-indigo-700 px-2 py-1 rounded-md font-bold">Change</span>
                  </div>
               </button>
@@ -902,7 +881,7 @@ export default function App() {
                   <RotateCcw size={14} /> Reset UI
                 </button>
                 <button 
-                  onClick={() => { setIsMobileMenuOpen(false); setCurrentUser(null); setAuthToken(null); setViewMode('print-designer'); }} 
+                  onClick={() => { setIsMobileMenuOpen(false); logout(); setViewMode('print-designer'); }}
                   className="flex-1 text-xs text-red-600 hover:bg-red-50 bg-white border border-red-200 p-2.5 rounded-lg font-bold uppercase cursor-pointer text-center"
                 >
                   Logout
@@ -910,7 +889,7 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <button onClick={() => {setIsMobileMenuOpen(false); setAuthModalOpen(true);}} className="w-full bg-indigo-600 text-white text-sm font-bold p-2.5 rounded-lg text-center">Login to your account</button>
+            <button onClick={() => {setIsMobileMenuOpen(false); openAuthModal();}} className="w-full bg-indigo-600 text-white text-sm font-bold p-2.5 rounded-lg text-center">Login to your account</button>
           )}
         </div>
       )}
@@ -1111,17 +1090,7 @@ export default function App() {
       {/* 4. PHYSICAL APPLET FOOTER */}
       <CinematicFooter />
 
-      <AuthModal 
-        isOpen={authModalOpen} 
-        onClose={() => setAuthModalOpen(false)} 
-        onLoginSuccess={(user, token) => {
-          setCurrentUser(user);
-          setAuthToken(token);
-          if (user.subscription_id || user.plan_id) setCurrentPlanId(user.subscription_id || user.plan_id);
-        }} 
-      />
-
-      {isPlanModalOpen && authToken && (
+      {isPlanModalOpen && isAuthenticated && authToken && (
         <PlanSelectionModal
           plans={subscriptionPlans}
           currentPlanId={currentPlanId}
@@ -1133,6 +1102,7 @@ export default function App() {
           }}
           onPlanSelected={(planId) => {
             setCurrentPlanId(planId);
+            void refreshUser(); // pull the new subscription into the session
             setIsPlanModalOpen(false);
             setSubscriptionCoupon(null);
           }}

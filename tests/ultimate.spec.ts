@@ -6,17 +6,17 @@ test.describe('Ultimate E2E Imposify Flow', () => {
   test('Complete User Journey: Register -> Configure Layout -> Apply Coupon -> Imposer -> Admin Check', async ({ page }) => {
     // 1. Navigation & Basic Checks
     await page.goto('/');
-    await expect(page.locator('text=Login')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Login', exact: true })).toBeVisible();
 
     // 2. Authentication (Registration)
-    await page.click('text=Login');
+    await page.getByRole('button', { name: 'Login', exact: true }).click();
     await page.click('text=Sign up here');
     const testEmail = `ultimate_${rand()}@imposify.test`;
     await page.fill('input[placeholder="Full Name"]', 'Ultimate User');
     await page.fill('input[placeholder="Email Address"]', testEmail);
     await page.fill('input[placeholder="Password"]', 'Password123!');
     await page.click('button:has-text("Sign Up")');
-    await expect(page.getByRole('button', { name: 'Logout' })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible({ timeout: 10000 });
 
     // 3. Layout configuration (Preset changes)
     // Switch to GATE Reference
@@ -58,6 +58,7 @@ test.describe('Ultimate E2E Imposify Flow', () => {
     await expect(page.locator('button:has-text("System Admin Console")')).toHaveCount(0);
 
     // 7. Logout
+    await page.getByRole('button', { name: 'Account menu' }).click();
     await page.getByRole('button', { name: 'Logout' }).click();
     await expect(page.getByRole('button', { name: 'Login' })).toBeVisible({ timeout: 5000 });
   });

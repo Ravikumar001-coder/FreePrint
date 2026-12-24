@@ -7,9 +7,9 @@ import { test, expect, APIRequestContext } from '@playwright/test';
 async function registerAndVerify(request: APIRequestContext, options: { data: { name: string; email: string; password: string } }) {
   const reg = await request.post('/api/auth/register', options);
   if (reg.status() !== 200) return reg;
-  const { dev_code, email } = await reg.json();
-  if (!dev_code) throw new Error('No dev_code returned: run e2e tests against a dev server without SMTP configured.');
-  return request.post('/api/auth/verify-email', { data: { email, code: dev_code } });
+  const { dev_code, email, verification_token } = await reg.json();
+  if (!dev_code) throw new Error('No dev_code returned: run e2e tests against a dev server with EMAIL_DEV_MODE=true and no SMTP.');
+  return request.post('/api/auth/verify-email', { data: { email, code: dev_code, verification_token } });
 }
 
 
@@ -212,6 +212,25 @@ test.describe('Email verification', () => {
     await expect(page.getByRole('dialog', { name: 'Verify Your Email' })).toBeVisible();
     await page.click('button:has-text("Verify Email")');
     await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+  });
+
+  test('a stranger who only knows the email cannot verify, resend, or lock the user out', async ({ request }) => {
+    const email = `pw_stranger_${rnd()}@example.com`;
+    const reg = await (await request.post('/api/auth/register', { data: { name: 'Target', email, password } })).json();
+    expect(reg.verification_token).toBeTruthy();
+
+    // Even the right code is refused without the session token...
+    let r = await request.post('/api/auth/verify-email', { data: { email, code: reg.dev_code } });
+    expect(r.status()).toBe(400);
+    r = await request.post('/api/auth/resend-verification', { data: { email, verification_token: 'nope' } });
+    expect(r.status()).toBe(400);
+    // ...and a flood of wrong guesses without it doesn't count against the account.
+    for (let i = 0; i < 12; i++) {
+      await request.post('/api/auth/verify-email', { data: { email, code: '000000', verification_token: 'x'.repeat(48) } });
+    }
+    r = await request.post('/api/auth/verify-email', { data: { email, code: reg.dev_code, verification_token: reg.verification_token } });
+    expect(r.status()).toBe(200);
+    expect((await r.json()).token).toBeTruthy();
   });
 
   test('sign-up with a domain that cannot receive mail is rejected (needs DNS)', async ({ request }) => {

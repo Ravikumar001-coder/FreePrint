@@ -126,7 +126,12 @@ const isFreeSubscription = (sid?: string | null) => !sid || sid === 'free' || si
 // ── Email normalisation ────────────────────────────────────────────────────
 // New emails are stored lower-case. Lookups are case-insensitive so accounts created
 // before normalisation (mixed-case rows) still match, whatever case the client sends.
-const normalizeEmail = (email: unknown): string => (typeof email === 'string' ? email.trim().toLowerCase() : '');
+// RFC 5321 caps an address at 254 characters; anything longer is treated as missing.
+const normalizeEmail = (email: unknown): string => {
+  if (typeof email !== 'string') return '';
+  const e = email.trim().toLowerCase();
+  return e.length <= 254 ? e : '';
+};
 
 /** All users whose email equals `email` ignoring case (more than one only for legacy duplicates). */
 async function findUserIdsByEmailInsensitive(email: string): Promise<string[]> {
@@ -208,38 +213,58 @@ const minutesUntilWindowEnds = (l: { windowStart: number }) => Math.max(1, Math.
 class TooManyCodesError extends Error {
   constructor(public minutes: number) { super(`Too many codes requested. Try again in ${minutes} minute(s).`); }
 }
-// devCode is kept only on dev servers without SMTP (emailIsSimulated()), where it is shown to the tester anyway.
-const verificationCodes = new Map<string, { hash: string; expires: number; attempts: number; sentAt: number; devCode?: string }>();
+// Each pending verification has an opaque session token, given only to whoever just registered or
+// proved the password at login. Verifying and resending require it, so a stranger who merely knows
+// the email can't burn the account's guess or resend budget (lockout abuse).
+// devCode is kept only in EMAIL_DEV_MODE (emailIsSimulated()), where it is shown to the tester anyway.
+const verificationCodes = new Map<string, {
+  hash: string; expires: number; attempts: number; sentAt: number; sessionToken: string; devCode?: string;
+}>();
 const hashCode = (code: string) => crypto.createHash('sha256').update(code).digest();
+const tokensMatch = (a: unknown, b: string) =>
+  typeof a === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
 /**
- * Email a fresh 6-digit code, unless one was sent within the cooldown (then the earlier code
- * stays valid). Returns the code itself only on dev servers without SMTP, for local testing.
+ * Email a fresh 6-digit code, unless one was sent within the cooldown (then the earlier code stays
+ * valid). The session token is kept across resends. `sendFailed` means the email didn't go out; the
+ * entry stays so the user can resend immediately with the same token.
  */
-async function issueVerificationCode(email: string): Promise<{ devCode?: string }> {
+async function issueVerificationCode(email: string): Promise<{ verificationToken: string; devCode?: string; sendFailed?: boolean }> {
   const key = normalizeEmail(email);
   const now = Date.now();
   const existing = verificationCodes.get(key);
   // The cooldown also covers a code that used up its guesses (it is kept, locked, not deleted).
   if (existing && existing.expires > now && now - existing.sentAt < VERIFY_RESEND_COOLDOWN_MS) {
-    return existing.devCode && existing.attempts < VERIFY_MAX_ATTEMPTS ? { devCode: existing.devCode } : {};
+    const usable = existing.devCode && existing.attempts < VERIFY_MAX_ATTEMPTS;
+    return { verificationToken: existing.sessionToken, ...(usable && { devCode: existing.devCode }) };
   }
   const limits = verifyLimitsFor(key);
   if (limits.codesSent >= VERIFY_MAX_CODES_PER_WINDOW) throw new TooManyCodesError(minutesUntilWindowEnds(limits));
   limits.codesSent += 1;
   const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
-  verificationCodes.set(key, {
+  const entry = {
     hash: hashCode(code).toString('hex'), expires: now + VERIFY_CODE_TTL_MIN * 60_000, attempts: 0, sentAt: now,
+    sessionToken: existing?.sessionToken ?? crypto.randomBytes(24).toString('hex'),
     ...(emailIsSimulated() && { devCode: code }),
-  });
+  };
+  verificationCodes.set(key, entry);
   try {
     await sendVerificationCode(email, code, VERIFY_CODE_TTL_MIN);
   } catch (err) {
-    verificationCodes.delete(key);
-    throw err;
+    console.error("[EMAIL] Failed to send verification code:", err);
+    entry.sentAt = 0; // allow an immediate resend
+    return { verificationToken: entry.sessionToken, sendFailed: true };
   }
-  return emailIsSimulated() ? { devCode: code } : {};
+  return { verificationToken: entry.sessionToken, ...(emailIsSimulated() && { devCode: code }) };
 }
+
+// Drop expired entries so these in-memory maps can't grow without bound.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of verificationCodes) if (v.expires + VERIFY_WINDOW_MS < now) verificationCodes.delete(k);
+  for (const [k, v] of verifyLimits) if (now - v.windowStart > VERIFY_WINDOW_MS) verifyLimits.delete(k);
+  for (const [k, v] of passwordResetTokens) if (v.expires < now) passwordResetTokens.delete(k);
+}, 10 * 60_000).unref();
 
 /** Trusted origin for links in emails. Never derived from request headers (Host header poisoning). */
 function appOrigin(req: any): string | null {
@@ -420,17 +445,14 @@ app.post('/api/auth/register', async (req, res) => {
     });
 
     // No session until the email is verified: send the code and let the client show the code step.
-    let devCode: string | undefined;
-    try {
-      ({ devCode } = await issueVerificationCode(newUser.email));
-    } catch (mailErr) {
-      console.error("[EMAIL] Failed to send verification code:", mailErr);
-      return res.json({ verification_required: true, email: newUser.email, message: "Account created, but we couldn't send the code. Use \"Resend code\" in a moment." });
-    }
+    const { verificationToken, devCode, sendFailed } = await issueVerificationCode(newUser.email);
     res.json({
       verification_required: true,
       email: newUser.email,
-      message: `We sent a 6-digit code to ${newUser.email}.`,
+      verification_token: verificationToken,
+      message: sendFailed
+        ? "Account created, but we couldn't send the code. Use \"Resend code\" to try again."
+        : `We sent a 6-digit code to ${newUser.email}.`,
       ...(devCode && { dev_code: devCode }),
     });
   } catch (error) {
@@ -481,17 +503,19 @@ app.post('/api/auth/login', async (req, res) => {
       clearLoginAttempts(email);
       if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
       try {
-        const { devCode } = await issueVerificationCode(user.email);
+        const { verificationToken, devCode, sendFailed } = await issueVerificationCode(user.email);
         return res.status(403).json({
-          error: `Please verify your email first. We sent a 6-digit code to ${user.email}.`,
+          error: sendFailed
+            ? `Please verify your email first. We couldn't send the code just now; use "Resend code".`
+            : `Please verify your email first. We sent a 6-digit code to ${user.email}.`,
           code: 'EMAIL_NOT_VERIFIED',
           email: user.email,
+          verification_token: verificationToken,
           ...(devCode && { dev_code: devCode }),
         });
       } catch (mailErr) {
         if (mailErr instanceof TooManyCodesError) return res.status(429).json({ error: mailErr.message });
-        console.error("[EMAIL] Failed to send verification code:", mailErr);
-        return res.status(503).json({ error: "We couldn't send your verification code. Please try again in a moment." });
+        throw mailErr;
       }
     }
 
@@ -644,16 +668,19 @@ app.post('/api/auth/verify-email', async (req, res) => {
     const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
     if (!email || !/^\d{6}$/.test(code)) return res.status(400).json({ error: "Enter the 6-digit code from your email." });
 
-    const limits = verifyLimitsFor(email);
-    if (limits.fails >= VERIFY_MAX_FAILS_PER_WINDOW) {
-      return res.status(429).json({ error: `Too many incorrect codes. Try again in ${minutesUntilWindowEnds(limits)} minute(s).` });
+    // Without the session token from register/login, nothing is checked or counted.
+    const entry = verificationCodes.get(email);
+    if (!entry || !tokensMatch(req.body.verification_token, entry.sessionToken)) {
+      return res.status(400).json({ error: "This verification session has expired. Log in again to get a new code." });
+    }
+    const existingLimits = verifyLimits.get(email); // read only: don't create entries on this path
+    if (existingLimits && existingLimits.fails >= VERIFY_MAX_FAILS_PER_WINDOW) {
+      return res.status(429).json({ error: `Too many incorrect codes. Try again in ${minutesUntilWindowEnds(existingLimits)} minute(s).` });
     }
 
     const user = await findUserByEmail(req.body.email, { role: true });
-    const entry = verificationCodes.get(email);
-    if (!user || !entry || entry.expires < Date.now()) {
-      if (entry) verificationCodes.delete(email);
-      return res.status(400).json({ error: "This code has expired or is invalid. Request a new code." });
+    if (!user || entry.expires < Date.now()) {
+      return res.status(400).json({ error: "This code has expired. Request a new code." });
     }
     if (user.email_verified) {
       verificationCodes.delete(email);
@@ -664,6 +691,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
       return res.status(429).json({ error: "Too many incorrect attempts for this code. Request a new code." });
     }
     if (!crypto.timingSafeEqual(hashCode(code), Buffer.from(entry.hash, 'hex'))) {
+      const limits = verifyLimitsFor(email);
       entry.attempts += 1;
       limits.fails += 1;
       const left = Math.min(VERIFY_MAX_ATTEMPTS - entry.attempts, VERIFY_MAX_FAILS_PER_WINDOW - limits.fails);
@@ -691,23 +719,30 @@ app.post('/api/auth/verify-email', async (req, res) => {
   }
 });
 
-// POST /api/auth/resend-verification — same response whether or not the account exists
+// POST /api/auth/resend-verification — needs the session token from register/login
 app.post('/api/auth/resend-verification', async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "Email is required" });
     if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
-    const user = await findUserByEmail(req.body.email);
-    let devCode: string | undefined;
-    if (user && !user.email_verified) {
-      try {
-        ({ devCode } = await issueVerificationCode(user.email));
-      } catch (mailErr) {
-        // Same response either way, so the endpoint doesn't reveal accounts or limits.
-        if (!(mailErr instanceof TooManyCodesError)) console.error("[EMAIL] Failed to resend verification code:", mailErr);
-      }
+    const entry = verificationCodes.get(email);
+    // Same answer whether or not the account exists, so this can't be used to probe emails.
+    if (!entry || !tokensMatch(req.body.verification_token, entry.sessionToken)) {
+      return res.status(400).json({ error: "This verification session has expired. Log in again to get a new code." });
     }
-    res.json({ message: "If that account still needs verification, a new code is on its way.", ...(devCode && { dev_code: devCode }) });
+    const user = await findUserByEmail(req.body.email);
+    if (!user || user.email_verified) {
+      verificationCodes.delete(email);
+      return res.status(400).json({ error: "This email is already verified, or the account no longer exists. Please log in." });
+    }
+    try {
+      const { verificationToken, devCode, sendFailed } = await issueVerificationCode(user.email);
+      if (sendFailed) return res.status(503).json({ error: "We couldn't send the code. Please try again in a moment." });
+      res.json({ message: `A new code is on its way to ${user.email}.`, verification_token: verificationToken, ...(devCode && { dev_code: devCode }) });
+    } catch (mailErr) {
+      if (mailErr instanceof TooManyCodesError) return res.status(429).json({ error: mailErr.message });
+      throw mailErr;
+    }
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Server error" });
@@ -846,6 +881,12 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "Email is required" });
     if (!canSendEmail()) return res.status(503).json({ error: "Password reset by email is unavailable because this server can't send email." });
+    // Checked before looking the user up, so the answer is the same for every email (no enumeration).
+    const origin = appOrigin(req);
+    if (!origin) {
+      console.error('[CONFIG] APP_URL is not set: password reset emails are disabled in production.');
+      return res.status(503).json({ error: "Password reset is temporarily unavailable. Please contact support." });
+    }
 
     const user = await findUserByEmail(req.body.email);
 
@@ -860,12 +901,6 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 
     // Reset tokens are never written to production logs: anyone with log access could take over accounts.
     // The link's origin comes from APP_URL, never from the request's Host header (reset poisoning).
-    const origin = appOrigin(req);
-    if (!origin) {
-      passwordResetTokens.delete(token);
-      console.error('[CONFIG] APP_URL is not set: password reset emails are disabled in production.');
-      return res.status(503).json({ error: "Password reset is temporarily unavailable. Please contact support." });
-    }
     const resetLink = `${origin}/?reset_token=${token}`;
     try {
       await sendPasswordResetLink(user.email, resetLink, 60);

@@ -22,9 +22,9 @@ const rand = () => Math.random().toString(36).substring(2, 8);
 async function registerAndVerify(request: APIRequestContext, options: { data: { name: string; email: string; password: string } }) {
   const reg = await request.post('/api/auth/register', options);
   if (reg.status() !== 200) return reg;
-  const { dev_code, email } = await reg.json();
-  if (!dev_code) throw new Error('No dev_code returned: run e2e tests against a dev server without SMTP configured.');
-  return request.post('/api/auth/verify-email', { data: { email, code: dev_code } });
+  const { dev_code, email, verification_token } = await reg.json();
+  if (!dev_code) throw new Error('No dev_code returned: run e2e tests against a dev server with EMAIL_DEV_MODE=true and no SMTP.');
+  return request.post('/api/auth/verify-email', { data: { email, code: dev_code, verification_token } });
 }
 
 async function registerUser(page: Page, name = 'Test User') {

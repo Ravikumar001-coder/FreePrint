@@ -17,6 +17,8 @@ export type AuthMode = "login" | "register" | "verify-email" | "forgot-password"
 export interface VerificationPending {
   email: string;
   message: string;
+  /** Opaque token from register/login; required to verify or resend (stops strangers burning the limits). */
+  token: string;
   /** Only on development servers without SMTP: the code, so it can be filled in. */
   devCode?: string;
 }
@@ -68,8 +70,8 @@ interface AuthContextValue {
   /** Rejects with AuthError code "EMAIL_NOT_VERIFIED" (data: VerificationPending) when the email needs verifying. */
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string) => Promise<VerificationPending>;
-  verifyEmail: (email: string, code: string) => Promise<void>;
-  resendVerification: (email: string) => Promise<{ message: string; devCode?: string }>;
+  verifyEmail: (email: string, code: string, token: string) => Promise<void>;
+  resendVerification: (email: string, token: string) => Promise<{ message: string; devCode?: string; token: string }>;
   loginWithGoogle: (credential: string) => Promise<void>;
   requestPasswordReset: (email: string) => Promise<{ message: string; devResetToken?: string }>;
   resetPassword: (token: string, newPassword: string) => Promise<string>;
@@ -293,7 +295,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       completeAuth(data.token, data.user, name ? `Welcome back, ${name}!` : "Welcome back!");
     } catch (err) {
       if (err instanceof AuthError && err.code === "EMAIL_NOT_VERIFIED") {
-        const pending: VerificationPending = { email: err.data?.email || email, message: err.message, devCode: err.data?.dev_code };
+        const pending: VerificationPending = {
+          email: err.data?.email || email, message: err.message, token: err.data?.verification_token || "", devCode: err.data?.dev_code,
+        };
         throw new AuthError(err.message, err.status, err.code, pending);
       }
       throw err;
@@ -306,19 +310,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return {
       email: data.email || email,
       message: data.message || `We sent a 6-digit code to ${email}.`,
+      token: data.verification_token || "",
       devCode: data.dev_code,
     };
   }, []);
 
-  const verifyEmail = useCallback(async (email: string, code: string) => {
-    const data = await postJson("/api/auth/verify-email", { email, code }, "Couldn't verify the code. Please try again.");
+  const verifyEmail = useCallback(async (email: string, code: string, token: string) => {
+    const data = await postJson("/api/auth/verify-email", { email, code, verification_token: token }, "Couldn't verify the code. Please try again.");
     const name = firstName(data.user);
     completeAuth(data.token, data.user, name ? `Email verified. Welcome, ${name}!` : "Email verified. Welcome to DuplexPro!");
   }, [completeAuth]);
 
-  const resendVerification = useCallback(async (email: string) => {
-    const data = await postJson("/api/auth/resend-verification", { email }, "Couldn't resend the code. Please try again.");
-    return { message: data.message || "A new code is on its way.", devCode: data.dev_code as string | undefined };
+  const resendVerification = useCallback(async (email: string, token: string) => {
+    const data = await postJson("/api/auth/resend-verification", { email, verification_token: token }, "Couldn't resend the code. Please try again.");
+    return { message: data.message || "A new code is on its way.", devCode: data.dev_code as string | undefined, token: data.verification_token || token };
   }, []);
 
   const loginWithGoogle = useCallback(async (credential: string) => {

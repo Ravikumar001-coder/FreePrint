@@ -87,6 +87,7 @@ function AuthDialog() {
   const [googleWidth, setGoogleWidth] = useState(320);
   const [code, setCode] = useState("");
   const [verifyEmailAddr, setVerifyEmailAddr] = useState("");
+  const [verifyToken, setVerifyToken] = useState("");
   const [resendIn, setResendIn] = useState(0);
 
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -221,7 +222,7 @@ function AuthDialog() {
       } else if (mode === "register") {
         startVerification(await register(name.trim(), cleanEmail, password));
       } else if (mode === "verify-email") {
-        await verifyEmail(verifyEmailAddr, code);
+        await verifyEmail(verifyEmailAddr, code, verifyToken);
       } else if (mode === "forgot-password") {
         const result = await requestPasswordReset(cleanEmail);
         if (result.devResetToken) {
@@ -260,6 +261,7 @@ function AuthDialog() {
   const startVerification = (pending: VerificationPending) => {
     switchMode("verify-email");
     setVerifyEmailAddr(pending.email);
+    setVerifyToken(pending.token);
     setResendIn(RESEND_COOLDOWN_S);
     if (pending.devCode) {
       setCode(pending.devCode);
@@ -275,7 +277,8 @@ function AuthDialog() {
     setNotice(null);
     setSubmitting("resend");
     try {
-      const result = await resendVerification(verifyEmailAddr);
+      const result = await resendVerification(verifyEmailAddr, verifyToken);
+      setVerifyToken(result.token);
       setResendIn(RESEND_COOLDOWN_S);
       if (result.devCode) {
         setCode(result.devCode);

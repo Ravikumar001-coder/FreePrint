@@ -126,4 +126,5 @@ export interface CouponCode {
   usageLimit?: number;
   usedCount: number;
   active: boolean;
+  assignedUserId?: string; // personal voucher: only this user can use it, once
 }

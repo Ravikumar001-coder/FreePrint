@@ -87,6 +87,8 @@ interface AuthContextValue {
   requestPasswordReset: (email: string) => Promise<{ message: string; devResetToken?: string }>;
   resetPassword: (token: string, newPassword: string) => Promise<string>;
   logout: (options?: { silent?: boolean }) => void;
+  /** Revokes every session of this account except this one (e.g. after a password reset). */
+  logoutOtherDevices: () => Promise<void>;
   refreshUser: () => Promise<void>;
   updateUser: (patch: Partial<AuthUser>) => void;
   /** fetch() that adds the bearer token and ends the session if the server rejects it. */
@@ -151,6 +153,24 @@ function fromFirebase(err: unknown): unknown {
 }
 
 const linkPending = (email: string, message: string): VerificationPending => ({ email, message, method: "link", token: "" });
+
+/**
+ * Proof from the server that this browser knew an existing account's password, needed once to
+ * connect a Firebase sign-in to that account. Kept for the session (it survives a reload while the
+ * user goes to click the email link); the server limits it to 24 hours.
+ */
+const LINK_TOKEN_KEY = "imposer_firebase_link";
+const readLinkToken = (): string | undefined => {
+  try { return sessionStorage.getItem(LINK_TOKEN_KEY) || undefined; } catch { return undefined; }
+};
+const writeLinkToken = (token: string | null) => {
+  try {
+    if (token) sessionStorage.setItem(LINK_TOKEN_KEY, token);
+    else sessionStorage.removeItem(LINK_TOKEN_KEY);
+  } catch {
+    /* storage unavailable: the user can log in with the password again */
+  }
+};
 
 async function postJson(url: string, body: unknown, fallback: string): Promise<any> {
   let res: Response;
@@ -314,8 +334,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   /** Exchange a verified Firebase ID token for this app's session. */
   const exchangeFirebaseToken = useCallback(async (idToken: string, greeting: (name: string) => string) => {
-    const data = await postJson("/api/auth/firebase", { id_token: idToken, name: signUpNameRef.current }, "Login failed. Please try again.");
+    const data = await postJson("/api/auth/firebase", { id_token: idToken, name: signUpNameRef.current, link_token: readLinkToken() }, "Login failed. Please try again.");
     signUpNameRef.current = "";
+    writeLinkToken(null);
     void firebaseSignOut(); // our own token is the session from here on
     completeAuth(data.token, data.user, greeting(firstName(data.user)));
   }, [completeAuth]);
@@ -333,22 +354,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new AuthError(err.message, err.status, err.code, pending);
       }
       if (err instanceof AuthError && err.code === "FIREBASE_MIGRATION_REQUIRED") {
-        // An account from before email verification, password just confirmed by the server.
-        // Create its Firebase twin with the same password and send the verification link.
+        // An account from before email verification, password just confirmed by the server, which
+        // also sent proof of that (link token). Create its Firebase twin with the same password and
+        // send the verification link; the proof lets the verified sign-in connect to this account.
+        if (typeof err.data?.link_token === "string") writeLinkToken(err.data.link_token);
         try {
           await firebaseSignUp(email, password, "");
         } catch (fbErr) {
-          if (firebaseErrorCode(fbErr) === "auth/email-already-in-use") {
-            throw new AuthError("This email has a newer sign-in with a different password. Use \"Forgot your password?\" to reset it.");
+          if (firebaseErrorCode(fbErr) !== "auth/email-already-in-use") throw fromFirebase(fbErr);
+          // A Firebase sign-in already exists for this email. If it has this same password, use it.
+          let result: Awaited<ReturnType<typeof firebaseSignIn>>;
+          try {
+            result = await firebaseSignIn(email, password);
+          } catch (signInErr) {
+            if (isFirebaseCredentialError(signInErr)) {
+              throw new AuthError("This email has a newer sign-in with a different password. Use \"Forgot your password?\" to reset it, then log in.");
+            }
+            throw fromFirebase(signInErr);
           }
-          throw fromFirebase(fbErr);
+          if (result.verified) {
+            await exchangeFirebaseToken(result.idToken, name => (name ? `Welcome back, ${name}!` : "Welcome back!"));
+            return;
+          }
         }
         throw new AuthError("Please verify your email first.", 403, "EMAIL_NOT_VERIFIED",
           linkPending(email, `Please verify your email first. We sent a verification link to ${email}.`));
       }
       throw err;
     }
-  }, [completeAuth]);
+  }, [completeAuth, exchangeFirebaseToken]);
 
   const login = useCallback(async (email: string, password: string) => {
     if (!FIREBASE_ENABLED) return legacyLogin(email, password);
@@ -369,7 +403,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new AuthError("Please verify your email first.", 403, "EMAIL_NOT_VERIFIED",
         linkPending(email, `Please verify your email first. We sent a new verification link to ${email}.`));
     }
-    await exchangeFirebaseToken(result.idToken, name => (name ? `Welcome back, ${name}!` : "Welcome back!"));
+    try {
+      await exchangeFirebaseToken(result.idToken, name => (name ? `Welcome back, ${name}!` : "Welcome back!"));
+    } catch (err) {
+      if (!(err instanceof AuthError && err.code === "LINK_REQUIRED")) throw err;
+      // The email belongs to an account made outside Firebase. If this is also that account's
+      // password, the server logs in (or issues the proof to connect it); otherwise explain.
+      try {
+        await legacyLogin(email, password);
+      } catch (legacyErr) {
+        if (legacyErr instanceof AuthError && legacyErr.status === 400) throw err;
+        throw legacyErr;
+      }
+    }
   }, [legacyLogin, exchangeFirebaseToken]);
 
   // Sign-up never starts a session: the emailed code must be confirmed first.
@@ -441,7 +487,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       return {
         message: "If an account exists for that email, we've sent a reset link. Open it, choose a new password, then log in here. "
-          + "No email after a few minutes? Your account may be older: sign up again with the same email to recover it; your plan and credits are kept.",
+          + "No email after a few minutes? Accounts made before email links can't be reset this way: log in with Google, or contact support.",
       };
     }
     const data = await postJson("/api/auth/forgot-password", { email }, "Couldn't send the reset link. Please try again.");
@@ -460,6 +506,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     clearSession();
     if (!options.silent) toast.info("You've been logged out.");
   }, [clearSession, toast]);
+
+  const logoutOtherDevices = useCallback(async () => {
+    let res: Response;
+    try {
+      res = await authFetch("/api/auth/logout-all", { method: "POST" });
+    } catch {
+      throw new AuthError(NETWORK_ERROR_MESSAGE);
+    }
+    const data = await readJson(res);
+    if (!res.ok || typeof data?.token !== "string") throw toAuthError(res, data, "Couldn't sign out other devices.");
+    setSession(prev => (prev ? { ...prev, token: data.token } : prev));
+    toast.success("Signed out of all other devices.");
+  }, [authFetch, setSession, toast]);
 
   const refreshUser = useCallback(async () => {
     if (!tokenRef.current) return;
@@ -560,6 +619,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     requestPasswordReset,
     resetPassword,
     logout,
+    logoutOtherDevices,
     refreshUser,
     updateUser,
     authFetch,
@@ -567,7 +627,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     openAuthModal,
     closeAuthModal,
   }), [session, user, isAuthenticated, isLoading, roleSlug, login, register, verifyEmail, resendVerification, completeLinkVerification, resendVerificationLink, loginWithGoogle, requestPasswordReset,
-    resetPassword, logout, refreshUser, updateUser, authFetch, authModal, openAuthModal, closeAuthModal]);
+    resetPassword, logout, logoutOtherDevices, refreshUser, updateUser, authFetch, authModal, openAuthModal, closeAuthModal]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

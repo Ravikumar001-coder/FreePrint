@@ -588,32 +588,8 @@ export default function App() {
         setImposeProgressText(progressText);
       });
 
-      // Increment coupon count if a coupon is active
-      if (appliedCoupon) {
-        setCouponCodes(prev => {
-          const updated = prev.map(c => {
-            if (c.id === appliedCoupon.id) {
-              const nextCount = c.usedCount + 1;
-              const limitExceeded = c.usageLimit !== undefined && nextCount >= c.usageLimit;
-              return {
-                ...c,
-                usedCount: nextCount,
-                active: limitExceeded ? false : c.active
-              };
-            }
-            return c;
-          });
-          
-          const matched = updated.find(c => c.id === appliedCoupon.id);
-          if (matched && !matched.active) {
-            setAppliedCoupon(null);
-            setCompileSuccessText(`Compiled successfully! Voucher "${matched.code}" reached its limit and is now de-activated.`);
-          } else if (matched) {
-            setAppliedCoupon(matched);
-          }
-          return updated;
-        });
-      }
+      // Voucher use counts are kept by the server only (the old local "+1" never reached it and
+      // made the admin list disagree with the database).
 
       // Prepare save blob
       const exactBuffer = compiledPdf.slice().buffer;

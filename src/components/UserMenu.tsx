@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, Crown, LogOut, ShieldAlert, Zap } from "lucide-react";
+import { useToast } from "./ui/toast";
 import { useAuth, AuthUser } from "../auth/AuthContext";
 
 export function displayNameOf(user: AuthUser | null) {
@@ -49,7 +50,8 @@ interface UserMenuProps {
 
 /** Header avatar button with an account dropdown (disclosure pattern, so items stay plain buttons). */
 export default function UserMenu({ planName, onChangePlan }: UserMenuProps) {
-  const { user, isAdmin, logout } = useAuth();
+  const { user, isAdmin, logout, logoutOtherDevices } = useAuth();
+  const toast = useToast();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -130,6 +132,17 @@ export default function UserMenu({ planName, onChangePlan }: UserMenuProps) {
           </div>
 
           <div className="p-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                logoutOtherDevices().catch(err => toast.error(err instanceof Error ? err.message : "Couldn't sign out other devices."));
+              }}
+              className="w-full flex items-center gap-2 px-2 py-2 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+            >
+              <LogOut size={14} />
+              Sign out other devices
+            </button>
             <button
               type="button"
               onClick={() => { setOpen(false); logout(); }}

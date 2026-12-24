@@ -274,9 +274,28 @@ async function issueVerificationCode(email: string): Promise<{ verificationToken
   return { verificationToken: entry.sessionToken, ...(emailIsSimulated() && { devCode: code }) };
 }
 
+/** Firebase ID tokens already exchanged for a session (sha256 → expiry ms): each works once. */
+const exchangedFirebaseTokens = new Map<string, number>();
+/** A Firebase sign-in older than this can't start a session (allows time to click the email link). */
+const FIREBASE_MAX_AUTH_AGE_S = 60 * 60;
+/** Proof, from this server, that the browser knew an existing account's password (see /api/auth/firebase). */
+const FIREBASE_LINK_PURPOSE = 'firebase-link';
+const signFirebaseLinkToken = (user: { user_id: string; email: string }) =>
+  jwt.sign({ purpose: FIREBASE_LINK_PURPOSE, uid: user.user_id, email: user.email }, JWT_SECRET, { expiresIn: '24h' });
+function firebaseLinkTokenUser(token: unknown): string | null {
+  if (typeof token !== 'string' || !token || token.length > 2048) return null;
+  try {
+    const d: any = jwt.verify(token, JWT_SECRET);
+    return d?.purpose === FIREBASE_LINK_PURPOSE && typeof d.uid === 'string' ? d.uid : null;
+  } catch {
+    return null;
+  }
+}
+
 // Drop expired entries so these in-memory maps can't grow without bound.
 setInterval(() => {
   const now = Date.now();
+  for (const [k, exp] of exchangedFirebaseTokens) if (exp < now) exchangedFirebaseTokens.delete(k);
   for (const [k, v] of verificationCodes) if (v.expires + VERIFY_WINDOW_MS < now) verificationCodes.delete(k);
   for (const [k, v] of verifyLimits) if (now - v.windowStart > VERIFY_WINDOW_MS) verifyLimits.delete(k);
   for (const [k, v] of passwordResetTokens) if (v.expires < now) passwordResetTokens.delete(k);
@@ -320,6 +339,8 @@ const authenticateToken = (req: any, res: any, next: any) => {
   if (token == null) return res.status(401).json({ error: "Unauthorized: Missing Token" });
   jwt.verify(token, JWT_SECRET, async (err: any, decodedUser: any) => {
     if (err) return res.status(403).json({ error: "Forbidden: Invalid or Expired Token" });
+    // Other tokens signed with the same secret (e.g. Firebase link tokens) are not sessions.
+    if (decodedUser?.purpose || typeof decodedUser?.id !== 'string') return res.status(403).json({ error: "Forbidden: Invalid or Expired Token" });
     
     try {
       const user = await prisma.user.findUnique({
@@ -525,6 +546,8 @@ app.post('/api/auth/login', async (req, res) => {
           error: "Please verify your email first. We'll email you a verification link.",
           code: 'FIREBASE_MIGRATION_REQUIRED',
           email: user.email,
+          // Lets this browser (which just proved the password) connect the new Firebase sign-in to this account.
+          link_token: signFirebaseLinkToken(user),
         });
       }
       if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
@@ -641,24 +664,38 @@ app.post('/api/auth/firebase', async (req, res) => {
     if (decoded.email_verified !== true) {
       return res.status(403).json({ error: "Please verify your email first: open the link we emailed you.", code: 'EMAIL_NOT_VERIFIED' });
     }
+    // Only fresh sign-ins, and each token once: a leaked ID token can't be turned into a new session later.
+    const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
+    if (!decoded.auth_time || Date.now() / 1000 - decoded.auth_time > FIREBASE_MAX_AUTH_AGE_S || exchangedFirebaseTokens.has(tokenKey)) {
+      return res.status(401).json({ error: "Your sign-in timed out. Please log in again." });
+    }
 
     const email = normalizeEmail(decoded.email);
     if (!email) return res.status(400).json({ error: "Invalid email address." });
     const requestedName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
     let user = await findUserByEmail(email, { role: true });
 
-    if (user && (user.password_hash || !user.email_verified)) {
-      // Existing account (made before Firebase, or by Google). Firebase has proven the email is
-      // owned by this person and now holds their password. Any local password was set without that
-      // proof (account pre-hijacking), so drop it, and change email_verified_at, the session
-      // version, which revokes every token issued before this moment.
+    if (user && user.auth_provider !== 'firebase') {
+      // An account that exists outside Firebase (password or Google). A verified Firebase email is
+      // NOT enough to take it over: anyone can create a Firebase account for someone else's email,
+      // and if the owner clicks the verification email Firebase sends them, that account becomes
+      // verified with the stranger's password. So the first link needs proof from this browser that
+      // it knew the account's password: the link token from /api/auth/login (FIREBASE_MIGRATION_REQUIRED).
+      if (firebaseLinkTokenUser(req.body?.link_token) !== user.user_id) {
+        return res.status(409).json({
+          error: "This email already has an account. Log in with that account's password, or continue with Google.",
+          code: 'LINK_REQUIRED',
+        });
+      }
+      // Proven: drop the old local password (Firebase holds the password now) and change
+      // email_verified_at, the session version, so every token issued before this moment is revoked.
       user = await prisma.user.update({
         where: { user_id: user.user_id },
         data: {
           password_hash: null,
           email_verified: true,
           email_verified_at: new Date(),
-          ...(user.auth_provider === 'local' && { auth_provider: 'firebase' }),
+          auth_provider: 'firebase',
           ...(!user.full_name && requestedName && { full_name: requestedName }),
         },
         include: { role: true },
@@ -686,7 +723,8 @@ app.post('/api/auth/firebase', async (req, res) => {
       });
     }
 
-    user = await grantOwnerAdmin(user);
+    // No owner-admin grant here: Firebase only proves someone clicked a link sent to the address
+    // (see above). The owner's admin role comes from the Google sign-in route.
 
     if (user.status === 'suspended' || user.status === 'banned') {
       return res.status(403).json({ error: "Account suspended. Please contact support." });
@@ -698,6 +736,7 @@ app.post('/api/auth/firebase', async (req, res) => {
       include: { role: true },
     });
 
+    exchangedFirebaseTokens.set(tokenKey, decoded.exp * 1000);
     const token = signSessionToken(user);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { password_hash: _, ...userWithoutPassword } = user;
@@ -890,6 +929,19 @@ app.post('/api/auth/resend-verification', async (req, res) => {
 });
 
 // GET /api/auth/me — get profile
+// POST /api/auth/logout-all — sign out every device (e.g. after resetting a password elsewhere).
+// Changing email_verified_at, the session version, revokes every token; this device gets a new one.
+app.post('/api/auth/logout-all', authenticateToken, async (req: any, res: any) => {
+  try {
+    if (req.user.impersonator) return res.status(403).json({ error: "Not available while impersonating." });
+    const user = await prisma.user.update({ where: { user_id: req.user.id }, data: { email_verified_at: new Date() } });
+    res.json({ success: true, token: signSessionToken(user) });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 app.get('/api/auth/me', authenticateToken, async (req: any, res: any) => {
   try {
     const user = await prisma.user.findUnique({
@@ -1503,11 +1555,15 @@ app.patch('/api/admin/users/:id/send-coupon', authenticateToken, requireRole('ad
     const user = await prisma.user.findUnique({ where: { user_id: id } });
     if (!user) return res.status(404).json({ error: "User not found" });
 
-    console.log("RECEIVED PAYLOAD:", req.body);
-    console.log("is_custom is:", is_custom, "type:", typeof is_custom);
 
     let newCoupon;
     if (is_custom) {
+      // Same rules as any voucher (no negative credits, percent 1-100, at least one benefit).
+      const check = validateCouponInput({
+        code: 'PERSONAL', discount_type: discount_type || 'none', discount_value: discount_value ?? 0,
+        free_credits: free_credits ?? 0, description: description ?? null,
+      }, null);
+      if (check.errors) return res.status(400).json({ error: check.errors.join(' '), errors: check.errors });
       const firstName = (user.full_name || 'GIFT').split(' ')[0].toUpperCase().replace(/[^A-Z0-9]/g, '');
       const creditsStr = free_credits ? free_credits.toString() : (discount_value ? `${discount_value}OFF` : 'VIP');
       let baseCode = `${firstName}${creditsStr}`;
@@ -1522,10 +1578,10 @@ app.patch('/api/admin/users/:id/send-coupon', authenticateToken, requireRole('ad
       newCoupon = await prisma.coupon.create({
         data: {
           code: uniqueCode,
-          discount_type: discount_type || 'none',
-          discount_value: discount_value || 0,
-          free_credits: free_credits || 0,
-          description: description || `Custom Admin Voucher`,
+          discount_type: check.data.discount_type,
+          discount_value: check.data.discount_value,
+          free_credits: check.data.free_credits,
+          description: check.data.description || `Custom Admin Voucher`,
           usage_limit: 1,
           assigned_user_id: user.user_id,
           is_active: true
@@ -1533,7 +1589,7 @@ app.patch('/api/admin/users/:id/send-coupon', authenticateToken, requireRole('ad
       });
     } else {
       if (!coupon_code) return res.status(400).json({ error: "coupon_code is required" });
-      const coupon = await prisma.coupon.findUnique({ where: { code: coupon_code } });
+      const coupon = await findCoupon(coupon_code);
       if (!coupon) return res.status(404).json({ error: "Coupon not found" });
 
       const uniqueSuffix = Math.random().toString(36).substring(2, 8).toUpperCase();
@@ -2158,7 +2214,7 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
     // Until real payments exist, a paid plan can only be unlocked by a voucher that brings its price to 0.
     // (Credits-only or partial-discount vouchers used to unlock any paid plan.)
     if (plan.price_monthly > 0 && coupon_code) {
-      const c = await prisma.coupon.findUnique({ where: { code: coupon_code } });
+      const c = await findCoupon(coupon_code);
       const priceAfter = !c ? plan.price_monthly
         : c.discount_type === 'free' ? 0
         : c.discount_type === 'percent' ? plan.price_monthly * (1 - Math.min(100, Math.max(0, c.discount_value)) / 100)
@@ -2170,44 +2226,24 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
     }
 
     let discountApplied = false;
+    // every other lookup uses the slug
+    const setPlan = (client: any) => client.user.update({ where: { user_id: req.user.id }, data: { subscription_id: plan.plan_slug } });
+    let updatedUser: any;
 
     if (coupon_code) {
-      const coupon = await prisma.coupon.findUnique({ where: { code: coupon_code } });
-      if (!coupon || !coupon.is_active || (coupon.usage_limit && coupon.used_count >= coupon.usage_limit)) {
+      const coupon = await findCoupon(coupon_code);
+      if (!couponUsable(coupon)) {
         return res.status(404).json({ error: "Invalid or expired coupon code" });
       }
       if (coupon.assigned_user_id && coupon.assigned_user_id !== req.user.id) {
         return res.status(403).json({ error: "Forbidden: This voucher belongs to a different user" });
       }
-      
-      const existingRedemption = await prisma.userCouponRedemption.findUnique({
-        where: {
-          user_id_coupon_code: { user_id: req.user.id, coupon_code: coupon.code }
-        }
-      });
-      if (existingRedemption) {
-        return res.status(403).json({ error: "Forbidden: You have already redeemed this voucher." });
-      }
-
-      if (coupon.assigned_user_id) {
-        await prisma.coupon.delete({ where: { coupon_id: coupon.coupon_id } });
-      } else {
-        await prisma.coupon.update({
-          where: { coupon_id: coupon.coupon_id },
-          data: { used_count: coupon.used_count + 1 }
-        });
-      }
-
-      await prisma.userCouponRedemption.create({
-        data: { user_id: req.user.id, coupon_code: coupon.code }
-      });
+      // The voucher is used up and the plan changed together, or neither happens.
+      updatedUser = await consumeCoupon(coupon, req.user.id, setPlan);
       discountApplied = true;
+    } else {
+      updatedUser = await setPlan(prisma);
     }
-
-    const updatedUser = await prisma.user.update({
-      where: { user_id: req.user.id },
-      data: { subscription_id: plan.plan_slug } // every other lookup uses the slug
-    });
 
     await writeAuditLog({
       user_id: req.user.id,
@@ -2224,8 +2260,9 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
 
     res.json({ success: true, user: updatedUser });
   } catch (error: any) {
+    if (error instanceof CouponError) return res.status(error.status).json({ error: error.message });
     console.error("Error selecting plan:", error);
-    res.status(500).json({ error: error.message || "Failed to select plan" });
+    res.status(500).json({ error: "Failed to select plan" });
   }
 });
 
@@ -2455,42 +2492,189 @@ app.delete('/api/admin/plans/:id', authenticateToken, requireRole('admin'), asyn
   }
 });
 
+// ── Coupons: validation, lookup and one-time redemption ────────────────────
+const COUPON_TYPES = ['percent', 'fixed', 'free', 'none'];
+const COUPON_CODE_RE = /^[A-Z0-9][A-Z0-9-]{2,29}$/;
+
+/** Codes are stored upper-case; lookups accept any case (and exact legacy rows). */
+async function findCoupon(rawCode: unknown, client: any = prisma): Promise<any> {
+  const code = typeof rawCode === 'string' ? rawCode.trim() : '';
+  if (!code || code.length > 60) return null;
+  const upper = code.toUpperCase();
+  const found = await client.coupon.findUnique({ where: { code: upper } });
+  if (found || code === upper) return found;
+  return client.coupon.findUnique({ where: { code } });
+}
+
+const couponUsable = (c: any) => !!c && c.is_active && !(c.usage_limit != null && c.used_count >= c.usage_limit);
+
+class CouponError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+/**
+ * Use up one redemption of `coupon` for `userId`, atomically: the per-user redemption row is
+ * created first (its unique key stops a double click from redeeming twice), and the use count
+ * only goes up while it is still under the limit (so two users can't both take the last use).
+ * `then` runs in the same transaction (e.g. add credits); if anything fails, nothing is kept.
+ */
+async function consumeCoupon<T>(coupon: any, userId: string, then: (tx: any) => Promise<T>): Promise<T> {
+  try {
+    return await prisma.$transaction(async (tx: any) => {
+      await tx.userCouponRedemption.create({ data: { user_id: userId, coupon_code: coupon.code } });
+      if (coupon.assigned_user_id) {
+        // Personal vouchers are single-use: remove it (the redemption row keeps the history).
+        const gone = await tx.coupon.deleteMany({ where: { coupon_id: coupon.coupon_id, assigned_user_id: userId } });
+        if (gone.count !== 1) throw new CouponError(404, "Invalid or expired coupon code");
+      } else {
+        const where: any = { coupon_id: coupon.coupon_id, is_active: true };
+        if (coupon.usage_limit != null) where.used_count = { lt: coupon.usage_limit };
+        const used = await tx.coupon.updateMany({ where, data: { used_count: { increment: 1 } } });
+        if (used.count !== 1) throw new CouponError(404, "This voucher has just run out of uses.");
+      }
+      return then(tx);
+    });
+  } catch (err: any) {
+    if (err?.code === 'P2002') throw new CouponError(403, "Forbidden: You have already redeemed this voucher.");
+    throw err;
+  }
+}
+
+/** Validate an admin coupon create/update. Returns clean data or the problems. */
+function validateCouponInput(body: any, existing: any | null): { data?: any; errors?: string[] } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { errors: ['Invalid request body.'] };
+  const errors: string[] = [];
+  const data: any = {};
+  const allowed = new Set(['code', 'discount_type', 'discount_value', 'free_credits', 'description', 'usage_limit', 'is_active']);
+  for (const key of Object.keys(body)) if (!allowed.has(key)) errors.push(`Unknown or read-only field "${key}".`);
+
+  if (body.code !== undefined) {
+    const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+    if (existing) {
+      if (code !== existing.code) errors.push("A voucher's code can't be changed: redemptions refer to it.");
+    } else if (!COUPON_CODE_RE.test(code)) errors.push('Code must be 3-30 letters, digits or dashes (e.g. MONSOON30).');
+    else data.code = code;
+  } else if (!existing) errors.push('Code is required.');
+
+  if (body.discount_type !== undefined) {
+    if (!COUPON_TYPES.includes(body.discount_type)) errors.push(`Discount type must be one of: ${COUPON_TYPES.join(', ')}.`);
+    else data.discount_type = body.discount_type;
+  }
+  if (body.discount_value !== undefined) {
+    const v = Number(body.discount_value);
+    if (typeof body.discount_value === 'boolean' || body.discount_value === null || !Number.isFinite(v)) errors.push('Discount value must be a number.');
+    else data.discount_value = Math.round(v * 100) / 100;
+  }
+  if (body.free_credits !== undefined) {
+    const v = Number(body.free_credits);
+    if (body.free_credits === null || !Number.isInteger(v) || v < 0 || v > 100000) errors.push('Free credits must be a whole number from 0 to 100,000.');
+    else data.free_credits = v;
+  }
+  if (body.description !== undefined) {
+    const d = body.description;
+    if (d !== null && typeof d !== 'string') errors.push('Description must be text.');
+    else if (String(d ?? '').trim().length > 200) errors.push('Description must be at most 200 characters.');
+    else data.description = String(d ?? '').trim() || null;
+  }
+  if (body.usage_limit !== undefined) {
+    if (body.usage_limit === null || body.usage_limit === '') data.usage_limit = null;
+    else {
+      const v = Number(body.usage_limit);
+      if (!Number.isInteger(v) || v < 1 || v > 1000000) errors.push('Usage limit must be a whole number from 1 to 1,000,000, or empty for unlimited.');
+      else data.usage_limit = v;
+    }
+  }
+  if (body.is_active !== undefined) {
+    if (typeof body.is_active !== 'boolean') errors.push('Active must be true or false.');
+    else data.is_active = body.is_active;
+  }
+  if (errors.length) return { errors };
+
+  // Rules on the coupon as it would be after this change.
+  const merged: any = { discount_type: 'none', discount_value: 0, free_credits: 0, usage_limit: null, used_count: 0, is_active: true, ...(existing || {}), ...data };
+  if (merged.discount_type === 'free') data.discount_value = merged.discount_value = 100;
+  if (merged.discount_type === 'none') data.discount_value = merged.discount_value = 0;
+  if (merged.discount_type === 'percent' && !(merged.discount_value >= 1 && merged.discount_value <= 100)) errors.push('A percentage discount must be between 1 and 100.');
+  if (merged.discount_type === 'fixed' && !(merged.discount_value > 0 && merged.discount_value <= 100000)) errors.push('A fixed discount must be more than ₹0 (at most ₹100,000).');
+  if (merged.discount_type === 'none' && !(merged.free_credits > 0)) errors.push('A voucher needs a discount, free credits, or both.');
+  if (existing && merged.usage_limit != null && merged.usage_limit < merged.used_count) {
+    errors.push(`It has already been used ${merged.used_count} time(s); the limit can't be lower than that.`);
+  }
+  if (existing && data.is_active === true && merged.usage_limit != null && merged.used_count >= merged.usage_limit) {
+    errors.push('This voucher has no uses left: raise its usage limit to reactivate it.');
+  }
+  return errors.length ? { errors } : { data };
+}
+
 app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
     const coupons = await prisma.coupon.findMany({ orderBy: { created_at: 'desc' }});
     res.json(coupons);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error("List coupons failed:", err);
+    res.status(500).json({ error: "Couldn't load vouchers." });
   }
 });
 
 app.post('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
-    const coupon = await prisma.coupon.create({ data: req.body });
+    const { data, errors } = validateCouponInput(req.body, null);
+    if (errors) return res.status(400).json({ error: errors.join(' '), errors });
+    if (await findCoupon(data.code)) return res.status(409).json({ error: `The code "${data.code}" already exists.` });
+    const coupon = await prisma.coupon.create({ data });
+    await writeAuditLog({
+      user_id: req.user.id, action_type: 'CREATE', action_category: 'COUPON', table_name: 'Coupon',
+      record_id: coupon.coupon_id, new_values: coupon, severity: 'warning', notes: `Voucher '${coupon.code}' created`,
+    });
     res.json(coupon);
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error("Create coupon failed:", err);
+    res.status(500).json({ error: "Couldn't create the voucher." });
   }
 });
 
 app.patch('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
-    const coupon = await prisma.coupon.update({
-      where: { coupon_id: req.params.id },
-      data: req.body
+    const existing = await prisma.coupon.findUnique({ where: { coupon_id: req.params.id } });
+    if (!existing) return res.status(404).json({ error: "Voucher not found." });
+    const { data, errors } = validateCouponInput(req.body, existing);
+    if (errors) return res.status(400).json({ error: errors.join(' '), errors });
+    const coupon = await prisma.coupon.update({ where: { coupon_id: existing.coupon_id }, data });
+    const changed = Object.keys(data).filter(k => (existing as any)[k] !== (coupon as any)[k]);
+    await writeAuditLog({
+      user_id: req.user.id, action_type: 'UPDATE', action_category: 'COUPON', table_name: 'Coupon', record_id: coupon.coupon_id,
+      old_values: Object.fromEntries(changed.map(k => [k, (existing as any)[k]])),
+      new_values: Object.fromEntries(changed.map(k => [k, (coupon as any)[k]])),
+      severity: 'warning', notes: `Voucher '${coupon.code}' updated: ${changed.join(', ') || 'no changes'}`,
     });
     res.json(coupon);
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error("Update coupon failed:", err);
+    res.status(500).json({ error: "Couldn't update the voucher." });
   }
 });
 
 app.delete('/api/admin/coupons/:id', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
-    await prisma.coupon.delete({ where: { coupon_id: req.params.id } });
+    const coupon = await prisma.coupon.findUnique({ where: { coupon_id: req.params.id } });
+    if (!coupon) return res.status(404).json({ error: "Voucher not found." });
+    // A used voucher is part of people's history (and blocks re-use of its code); keep it.
+    const redemptions = await prisma.userCouponRedemption.count({ where: { coupon_code: coupon.code } });
+    if (coupon.used_count > 0 || redemptions > 0) {
+      return res.status(409).json({
+        error: `"${coupon.code}" has been redeemed ${Math.max(coupon.used_count, redemptions)} time(s). Deactivate it instead so nobody else can use it.`,
+      });
+    }
+    await prisma.coupon.delete({ where: { coupon_id: coupon.coupon_id } });
+    await writeAuditLog({
+      user_id: req.user.id, action_type: 'DELETE', action_category: 'COUPON', table_name: 'Coupon',
+      record_id: coupon.coupon_id, old_values: coupon, severity: 'warning', notes: `Voucher '${coupon.code}' deleted`,
+    });
     res.json({ success: true });
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error("Delete coupon failed:", err);
+    res.status(500).json({ error: "Couldn't delete the voucher." });
   }
 });
 
@@ -2524,8 +2708,8 @@ app.post('/api/admin/manual', authenticateToken, requireRole('admin'), upload.si
 
 app.get('/api/coupons/:code', async (req: any, res: any) => {
   try {
-    const coupon = await prisma.coupon.findUnique({ where: { code: req.params.code } });
-    if (!coupon || !coupon.is_active || (coupon.usage_limit && coupon.used_count >= coupon.usage_limit)) {
+    const coupon = await findCoupon(req.params.code);
+    if (!couponUsable(coupon)) {
       return res.status(404).json({ error: "Invalid or expired coupon code" });
     }
 
@@ -2557,69 +2741,48 @@ app.get('/api/coupons/:code', async (req: any, res: any) => {
 
     res.json(coupon);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error("Coupon lookup failed:", err);
+    res.status(500).json({ error: "Couldn't check the voucher. Please try again." });
   }
 });
 
 app.post('/api/coupons/:code/redeem', authenticateToken, async (req: any, res: any) => {
   try {
-    const coupon = await prisma.coupon.findUnique({ where: { code: req.params.code } });
-    if (!coupon || !coupon.is_active || (coupon.usage_limit && coupon.used_count >= coupon.usage_limit)) {
+    const coupon = await findCoupon(req.params.code);
+    if (!couponUsable(coupon)) {
       return res.status(404).json({ error: "Invalid or expired coupon code" });
     }
-
     if (coupon.assigned_user_id && coupon.assigned_user_id !== req.user.id) {
       return res.status(403).json({ error: "Forbidden: This voucher belongs to a different user" });
     }
-
-    const existingRedemption = await prisma.userCouponRedemption.findUnique({
-      where: {
-        user_id_coupon_code: { user_id: req.user.id, coupon_code: coupon.code }
-      }
-    });
-    if (existingRedemption) {
-      return res.status(403).json({ error: "Forbidden: You have already redeemed this voucher." });
-    }
-
-    if (coupon.free_credits > 0) {
-      const updatedUser = await prisma.user.update({
-        where: { user_id: req.user.id },
-        data: { credit_balance: { increment: coupon.free_credits } },
-        select: { credit_balance: true }
-      });
-
-      if (coupon.assigned_user_id) {
-        await prisma.coupon.delete({ where: { coupon_id: coupon.coupon_id } });
-      } else {
-        await prisma.coupon.update({
-          where: { coupon_id: coupon.coupon_id },
-          data: { used_count: { increment: 1 } }
-        });
-      }
-
-      await prisma.userCouponRedemption.create({
-        data: { user_id: req.user.id, coupon_code: coupon.code }
-      });
-
-      await writeAuditLog({
-        user_id: req.user.id,
-        action_type: 'redeem_coupon',
-        action_category: 'commerce',
-        table_name: 'User',
-        record_id: req.user.id,
-        new_values: { coupon_code: coupon.code, free_credits: coupon.free_credits, new_balance: updatedUser.credit_balance },
-        severity: 'info',
-        api_endpoint: `/api/coupons/${coupon.code}/redeem`,
-        http_method: 'POST',
-        notes: `User redeemed coupon '${coupon.code}' for ${coupon.free_credits} credits.`,
-      });
-
-      return res.json({ success: true, message: `Successfully claimed ${coupon.free_credits} credits!`, new_balance: updatedUser.credit_balance });
-    } else {
+    if (!(coupon.free_credits > 0)) {
       return res.status(400).json({ error: "This coupon does not provide free credits. Apply it at checkout instead." });
     }
+
+    const updatedUser = await consumeCoupon<{ credit_balance: number }>(coupon, req.user.id, (tx: any) => tx.user.update({
+      where: { user_id: req.user.id },
+      data: { credit_balance: { increment: coupon.free_credits } },
+      select: { credit_balance: true }
+    }));
+
+    await writeAuditLog({
+      user_id: req.user.id,
+      action_type: 'redeem_coupon',
+      action_category: 'commerce',
+      table_name: 'User',
+      record_id: req.user.id,
+      new_values: { coupon_code: coupon.code, free_credits: coupon.free_credits, new_balance: updatedUser.credit_balance },
+      severity: 'info',
+      api_endpoint: `/api/coupons/${coupon.code}/redeem`,
+      http_method: 'POST',
+      notes: `User redeemed coupon '${coupon.code}' for ${coupon.free_credits} credits.`,
+    });
+
+    return res.json({ success: true, message: `Successfully claimed ${coupon.free_credits} credits!`, new_balance: updatedUser.credit_balance });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    if (err instanceof CouponError) return res.status(err.status).json({ error: err.message });
+    console.error("Redeem coupon failed:", err);
+    res.status(500).json({ error: "Couldn't redeem the voucher. Please try again." });
   }
 });
 
@@ -2631,8 +2794,9 @@ app.post('/api/admin/users/:userId/send-coupon', authenticateToken, requireRole(
   try {
     const { userId } = req.params;
     const { coupon_code } = req.body;
-    
-    const coupon = await prisma.coupon.findUnique({ where: { code: coupon_code } });
+    if (typeof coupon_code !== 'string' || !coupon_code.trim()) return res.status(400).json({ error: "coupon_code is required" });
+
+    const coupon = await findCoupon(coupon_code);
     if (!coupon) return res.status(404).json({ error: "Coupon not found" });
 
     const notif = await prisma.notification.create({
@@ -2645,7 +2809,8 @@ app.post('/api/admin/users/:userId/send-coupon', authenticateToken, requireRole(
     });
     res.json({ success: true, notification: notif });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error("Send coupon failed:", err);
+    res.status(500).json({ error: "Couldn't send the voucher." });
   }
 });
 

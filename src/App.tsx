@@ -161,6 +161,9 @@ export default function App() {
   // or the session ending, wipes it from this browser; a guest who logs in keeps their file.
   const workspaceOwner = authLoading ? null : isAuthenticated && currentUser?.user_id ? `user:${currentUser.user_id}` : guestWorkspaceOwner();
   const ownerRef = useRef<string | null>(null);
+  // Bumped whenever the workspace is replaced (wiped or restored). Work started before that (e.g. a
+  // file still being read when the user logs out) is dropped instead of landing in the next workspace.
+  const workspaceEpochRef = useRef(0);
   const [workspaceReady, setWorkspaceReady] = useState(false);
 
   useEffect(() => {
@@ -174,6 +177,7 @@ export default function App() {
     const stillOwner = () => ownerRef.current === workspaceOwner;
 
     const wipeWorkspace = () => {
+      workspaceEpochRef.current++;
       setPdfFileBytes(null);
       setPdfMetadata(null);
       setConfig(DEFAULT_CONFIG);
@@ -186,6 +190,7 @@ export default function App() {
       // First load: restore only what this owner saved; anything else stored here is removed.
       const saved = readWorkspace();
       if (saved && saved.owner === workspaceOwner) {
+        workspaceEpochRef.current++;
         setConfig(saved.config);
         setPdfMetadata(saved.metadata);
         getPDFFromDB(workspaceOwner)
@@ -443,6 +448,8 @@ export default function App() {
 
   // Safe file loader routine
   const handleUploadPDF = async (file: File) => {
+    // A guest logging in keeps the same epoch (their file comes with them); logout or a switch doesn't.
+    const uploadEpoch = workspaceEpochRef.current;
     setUploadLoading(true);
     setUploadProgress(0);
     setCompileSuccessText(null);
@@ -459,12 +466,14 @@ export default function App() {
           try {
             const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
             const pCount = pdfDoc.getPageCount();
+            if (workspaceEpochRef.current !== uploadEpoch) { setUploadLoading(false); return; } // workspace changed hands meanwhile
             
             // Warn early when the file is over the plan's page limit (0 = unlimited).
             if (currentPlan.maxPagesLimit > 0 && pCount > currentPlan.maxPagesLimit) {
               alert(`File Limit Warning: This document has ${pCount} pages, but your plan "${currentPlan.name}" allows ${currentPlan.maxPagesLimit} pages per run. You can preview it, but to download it, choose fewer pages in the page selector or upgrade your plan (Tier: Change in the top bar).`);
             }
 
+            if (workspaceEpochRef.current !== uploadEpoch) { setUploadLoading(false); return; }
             setPdfFileBytes(bytes);
             const owner = ownerRef.current;
             if (owner) savePDFToDB(bytes, owner).catch(err => console.error("Failed to save PDF", err));

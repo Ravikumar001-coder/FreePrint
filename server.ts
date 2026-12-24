@@ -184,6 +184,17 @@ function clearLoginAttempts(email: string): void {
 // Key: token, Value: { email, expires }
 const passwordResetTokens = new Map<string, { email: string; expires: number }>();
 
+// ── Session tokens ──────────────────────────────────────────────────────────
+// Every JWT carries `sv` (session version) = the user's email_verified_at in ms (0 when unset),
+// read from the same row as the password hash that was verified. Linking Google to a local
+// account changes email_verified_at, so every token signed against the old value — including
+// one from a login racing the link — stops matching and is rejected. Exact match, no clock
+// granularity. (Uses an existing column, so no schema migration is needed.)
+const sessionVersionOf = (user: { email_verified_at?: Date | null }) => user.email_verified_at ? user.email_verified_at.getTime() : 0;
+function signSessionToken(user: { user_id: string; email: string; email_verified_at?: Date | null }, extra: Record<string, unknown> = {}, expiresIn: string = '7d') {
+  return jwt.sign({ id: user.user_id, email: user.email, sv: sessionVersionOf(user), ...extra }, JWT_SECRET, { expiresIn } as any);
+}
+
 // ── Auth Middleware ─────────────────────────────────────────────────────────
 const authenticateToken = (req: any, res: any, next: any) => {
   const authHeader = req.headers['authorization'];
@@ -202,9 +213,10 @@ const authenticateToken = (req: any, res: any, next: any) => {
         return res.status(401).json({ error: "Unauthorized: User not found" });
       }
 
-      // Tokens issued before the account was taken over by a verified Google sign-in are revoked.
-      if (user.email_verified_at && typeof decodedUser.iat === 'number' &&
-          decodedUser.iat < Math.floor(user.email_verified_at.getTime() / 1000)) {
+      // Revoked if the account's session version changed since signing (e.g. a verified Google
+      // sign-in took over a local account). Tokens from before `sv` existed count as version 0,
+      // so they keep working for accounts that were never re-verified.
+      if ((typeof decodedUser.sv === 'number' ? decodedUser.sv : 0) !== sessionVersionOf(user)) {
         return res.status(403).json({ error: "Forbidden: Invalid or Expired Token" });
       }
       
@@ -319,7 +331,7 @@ app.post('/api/auth/register', async (req, res) => {
       include: { role: true }
     });
 
-    const token = jwt.sign({ id: newUser.user_id, email: newUser.email }, JWT_SECRET, { expiresIn: '7d' });
+    const token = signSessionToken(newUser);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { password_hash: _, ...userWithoutPassword } = newUser;
     res.json({ token, user: userWithoutPassword });
@@ -391,7 +403,8 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    const token = jwt.sign({ id: user.user_id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
+    // Signed with the version read alongside the verified password hash (see signSessionToken).
+    const token = signSessionToken(user);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { password_hash: _, ...userWithoutPassword } = user;
     res.json({ token, user: userWithoutPassword });
@@ -436,9 +449,9 @@ app.post('/api/auth/google', async (req, res) => {
     if (user && !user.oauth_provider_id) {
       // Linking Google to an existing local account. Registration never verified that email, so
       // whoever set the local password may not own the address (account pre-hijacking). Google has
-      // now proven ownership: drop the unverified password and revoke every token issued before now
-      // (authenticateToken rejects tokens older than email_verified_at). Signing the new token below
-      // happens after this, so it stays valid.
+      // now proven ownership: drop the unverified password and change email_verified_at, which is the
+      // session version, so every previously issued token is revoked. The token signed below uses
+      // the new version.
       user = await prisma.user.update({
         where: { user_id: user.user_id },
         data: {
@@ -494,7 +507,7 @@ app.post('/api/auth/google', async (req, res) => {
       return res.status(403).json({ error: "Account suspended. Please contact support." });
     }
 
-    const token = jwt.sign({ id: user!.user_id, email: user!.email }, JWT_SECRET, { expiresIn: '7d' });
+    const token = signSessionToken(user!);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { password_hash: _, ...userWithoutPassword } = user!;
     res.json({ user: userWithoutPassword, token });
@@ -1207,7 +1220,7 @@ app.post('/api/admin/users/:id/impersonate', authenticateToken, requireRole('adm
       return res.status(403).json({ error: "Cannot impersonate a superadmin." });
     }
 
-    const token = jwt.sign({ id: targetUser.user_id, email: targetUser.email, impersonator: req.user.id }, JWT_SECRET, { expiresIn: '1h' });
+    const token = signSessionToken(targetUser, { impersonator: req.user.id }, '1h');
     
     await writeAuditLog({
       user_id: req.user.id,

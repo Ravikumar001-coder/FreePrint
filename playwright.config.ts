@@ -39,7 +39,14 @@ export default defineConfig({
   webServer: {
     command: 'npm run dev',
     // Dev-only: print emails to the console and let the API return verification codes.
-    env: { EMAIL_DEV_MODE: 'true' },
+    // Firebase is forced off so the tests exercise the emailed-code flow even if .env enables it.
+    env: {
+      EMAIL_DEV_MODE: 'true',
+      VITE_FIREBASE_API_KEY: '',
+      VITE_FIREBASE_AUTH_DOMAIN: '',
+      VITE_FIREBASE_PROJECT_ID: '',
+      FIREBASE_PROJECT_ID: '',
+    },
     url: 'http://127.0.0.1:3000',
     reuseExistingServer: !process.env.CI,
     timeout: 120 * 1000,

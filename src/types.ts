@@ -100,16 +100,20 @@ export interface SubscriptionPlan {
   name: string;
   pricePerMonth: number;
   description: string;
-  features: string[];
-  maxPagesLimit: number; // Max page processing allowed
+  features: string[]; // feature labels: from the plan's switches, then the admin's extra lines
+  customFeatures?: string[]; // just the admin's extra lines (features_json)
+  maxPagesLimit: number; // Max pages per run; 0 = unlimited
   costMultiplier: number; // e.g. 1.0 for standard, 0.8 for discount, 0.5 for premium
   maxFileSizeMb?: number;
   maxUploadsPerMonth?: number;
   weeklyCredits?: number;
   allowsWatermarkRemoval?: boolean;
   allowsBatchProcessing?: boolean;
+  allowsCustomPresets?: boolean;
+  allowsPriorityProcessing?: boolean;
   maxBatchSize?: number;
   isActive?: boolean;
+  tier?: string; // server plan_tier: free | pro | enterprise
 }
 
 export interface CouponCode {

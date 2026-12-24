@@ -139,7 +139,7 @@ export default function PlanSelectionModal({
                     <ul className="flex-1 space-y-3 mb-8">
                       <li className="flex items-start gap-2.5 text-sm text-slate-600">
                         <Check size={16} className="text-indigo-500 mt-0.5 shrink-0" />
-                        <span><strong>{plan.maxPagesLimit} pages</strong> per file limit</span>
+                        <span>{plan.maxPagesLimit === 0 ? <><strong>Unlimited</strong> pages per run</> : <><strong>{plan.maxPagesLimit} pages</strong> per run</>}</span>
                       </li>
                       <li className="flex items-start gap-2.5 text-sm text-slate-600">
                         <Check size={16} className="text-indigo-500 mt-0.5 shrink-0" />
@@ -147,14 +147,14 @@ export default function PlanSelectionModal({
                       </li>
                       <li className="flex items-start gap-2.5 text-sm text-slate-600">
                         <Check size={16} className="text-indigo-500 mt-0.5 shrink-0" />
-                        <span><strong>{plan.weeklyCredits || 50}</strong> processing credits / week</span>
+                        <span><strong>{plan.weeklyCredits ?? 0}</strong> processing credits / week</span>
                       </li>
-                      {plan.allowsWatermarkRemoval && (
-                        <li className="flex items-start gap-2.5 text-sm text-slate-600">
+                      {plan.features.filter(f => f !== "Standard features").map(feature => (
+                        <li key={feature} className="flex items-start gap-2.5 text-sm text-slate-600">
                           <Check size={16} className="text-indigo-500 mt-0.5 shrink-0" />
-                          <span>Remove Watermarks</span>
+                          <span>{feature}</span>
                         </li>
-                      )}
+                      ))}
 
                     </ul>
 

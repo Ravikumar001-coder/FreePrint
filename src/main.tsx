@@ -5,6 +5,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import App from './App.tsx';
 import AuthModal from './components/AuthModal';
 import { AuthProvider } from './auth/AuthContext';
+import { PlansProvider } from './plans/PlansContext';
 import { ToastProvider } from './components/ui/toast';
 import { GOOGLE_CLIENT_ID } from './auth/config';
 import { NotFound, Illustration } from './components/ui/not-found';
@@ -30,13 +31,15 @@ createRoot(document.getElementById('root')!).render(
     <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID || 'google-signin-not-configured'}>
       <ToastProvider>
         <AuthProvider>
-          <BrowserRouter>
-            <Routes>
-              <Route path="/" element={<App />} />
-              <Route path="*" element={<NotFoundPage />} />
-            </Routes>
-          </BrowserRouter>
-          <AuthModal />
+          <PlansProvider>
+            <BrowserRouter>
+              <Routes>
+                <Route path="/" element={<App />} />
+                <Route path="*" element={<NotFoundPage />} />
+              </Routes>
+            </BrowserRouter>
+            <AuthModal />
+          </PlansProvider>
         </AuthProvider>
       </ToastProvider>
     </GoogleOAuthProvider>

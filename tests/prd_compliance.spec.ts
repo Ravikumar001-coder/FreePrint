@@ -593,9 +593,10 @@ test.describe('FR-ADMIN: Admin API Requirements', () => {
       data: { pages_processed: 200, preset: 'gate', limit: 30 },
       headers: { Authorization: `Bearer ${adminToken}` }
     });
-    expect(resp.status()).toBe(402);
+    // 200 pages is over the Free plan's page limit: refused before credits are even checked.
+    expect(resp.status()).toBe(403);
     const body = await resp.json();
-    expect(body.error).toMatch(/(Limit Exceeded|Insufficient credits)/i);
+    expect(body.error).toMatch(/Limit Exceeded/i);
   });
 
   test('FR-ADMIN | /api/jobs/track allows within-limit processing', async ({ page }) => {

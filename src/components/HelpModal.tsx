@@ -108,7 +108,7 @@ const faqs = [
             </li>
           </ul>
         </div>
-        <p className="text-xs text-slate-500 italic">You can change your simulated tier in the Admin Panel or by clicking "Change" in the top bar (if logged in).</p>
+        <p className="text-xs text-slate-500 italic">You can change your plan by clicking "Change" next to your tier in the top bar (when logged in).</p>
       </div>
     )
   },

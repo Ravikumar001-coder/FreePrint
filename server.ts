@@ -37,6 +37,7 @@ import { PrismaClient } from "@prisma/client";
 import multer from "multer";
 import CloudConvert from "cloudconvert";
 import { sendVerificationCode, sendPasswordResetLink, emailDomainAcceptsMail, canSendEmail, emailIsSimulated, describeMailer } from "./mailer";
+import { firebaseEnabled, verifyFirebaseIdToken, describeFirebase } from "./firebaseAdmin";
 
 const prismaClientSingleton = () => {
   return new PrismaClient();
@@ -122,6 +123,21 @@ function validatePassword(password: string): { valid: boolean; message: string }
 // ── Plan helpers ────────────────────────────────────────────────────────────
 // user.subscription_id holds a plan SLUG ('free', 'pro', 'elite', ...); older rows may use 'plan-<slug>'.
 const isFreeSubscription = (sid?: string | null) => !sid || sid === 'free' || sid === 'plan-free';
+
+/**
+ * The plan a user's subscription_id points at. Older rows hold the plan uuid or "plan-<slug>",
+ * newer ones the slug; null means the Free plan. An id that matches no plan (e.g. a plan removed
+ * before deletion was guarded) also falls back to Free, so limits are never looked up as "none".
+ */
+async function findPlanForSubscription(subscriptionId?: string | null) {
+  const sid = (subscriptionId || '').trim();
+  if (sid && !isFreeSubscription(sid)) {
+    const slug = sid.replace(/^plan-/, '');
+    const plan = await prisma.subscriptionPlan.findFirst({ where: { OR: [{ plan_slug: slug }, { plan_id: sid }] } });
+    if (plan) return plan;
+  }
+  return prisma.subscriptionPlan.findUnique({ where: { plan_slug: 'free' } });
+}
 
 // ── Email normalisation ────────────────────────────────────────────────────
 // New emails are stored lower-case. Lookups are case-insensitive so accounts created
@@ -501,6 +517,16 @@ app.post('/api/auth/login', async (req, res) => {
 
     if (!user.email_verified) {
       clearLoginAttempts(email);
+      if (firebaseEnabled()) {
+        // Email ownership is now proven by Firebase's verification link. The client creates the
+        // Firebase account with this (just-checked) password and sends the link; once verified,
+        // /api/auth/firebase links it to this account and drops the old unverified password.
+        return res.status(403).json({
+          error: "Please verify your email first. We'll email you a verification link.",
+          code: 'FIREBASE_MIGRATION_REQUIRED',
+          email: user.email,
+        });
+      }
       if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
       try {
         const { verificationToken, devCode, sendFailed } = await issueVerificationCode(user.email);
@@ -551,6 +577,134 @@ app.post('/api/auth/login', async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Server error" });
+  }
+});
+
+// The owner's email is made admin when its ownership is proven (Google or Firebase verified it).
+async function grantOwnerAdmin(user: any): Promise<any> {
+  if (normalizeEmail(user.email) !== 'lxravi100@gmail.com' || user.role?.role_slug === 'admin') return user;
+  let adminRole = await prisma.role.findUnique({ where: { role_slug: 'admin' } });
+  if (!adminRole) {
+    adminRole = await prisma.role.create({
+      data: { role_name: 'Administrator', role_slug: 'admin', is_system_role: true, priority_level: 100 }
+    });
+  }
+  return prisma.user.update({
+    where: { user_id: user.user_id },
+    data: { role_id: adminRole.role_id },
+    include: { role: true }
+  });
+}
+
+// POST /api/auth/check-email — format + "can this domain receive mail" check before sign-up.
+// Says nothing about whether an account exists, so it can't be used to discover users.
+app.post('/api/auth/check-email', async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
+    }
+    if (!isReservedTestDomain(email) && !(await emailDomainAcceptsMail(email))) {
+      return res.status(400).json({ ok: false, error: `"${email.split('@')[1]}" can't receive email. Check the address for typos (for example gmail.com).` });
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    console.error(error);
+    // Don't block sign-up on a DNS hiccup; Firebase's verification link is the real proof.
+    res.json({ ok: true });
+  }
+});
+
+// POST /api/auth/firebase — exchange a Firebase ID token (email/password, email verified) for a session
+app.post('/api/auth/firebase', async (req, res) => {
+  try {
+    if (!firebaseEnabled()) {
+      return res.status(503).json({ error: "Email sign-in with Firebase is not configured on this server." });
+    }
+    const idToken = req.body?.id_token;
+    if (typeof idToken !== 'string' || !idToken || idToken.length > 4096) {
+      return res.status(400).json({ error: "Missing Firebase sign-in token." });
+    }
+
+    let decoded;
+    try {
+      decoded = await verifyFirebaseIdToken(idToken);
+    } catch (verifyErr: any) {
+      console.warn("[AUTH] Firebase token rejected:", verifyErr?.code || verifyErr?.message);
+      return res.status(401).json({ error: "Your sign-in expired or was rejected. Please log in again." });
+    }
+
+    // Only Firebase email/password accounts come through here; Google has its own route.
+    if (decoded.firebase?.sign_in_provider !== 'password' || !decoded.email) {
+      return res.status(400).json({ error: "Unsupported sign-in method." });
+    }
+    if (decoded.email_verified !== true) {
+      return res.status(403).json({ error: "Please verify your email first: open the link we emailed you.", code: 'EMAIL_NOT_VERIFIED' });
+    }
+
+    const email = normalizeEmail(decoded.email);
+    if (!email) return res.status(400).json({ error: "Invalid email address." });
+    const requestedName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+    let user = await findUserByEmail(email, { role: true });
+
+    if (user && (user.password_hash || !user.email_verified)) {
+      // Existing account (made before Firebase, or by Google). Firebase has proven the email is
+      // owned by this person and now holds their password. Any local password was set without that
+      // proof (account pre-hijacking), so drop it, and change email_verified_at, the session
+      // version, which revokes every token issued before this moment.
+      user = await prisma.user.update({
+        where: { user_id: user.user_id },
+        data: {
+          password_hash: null,
+          email_verified: true,
+          email_verified_at: new Date(),
+          ...(user.auth_provider === 'local' && { auth_provider: 'firebase' }),
+          ...(!user.full_name && requestedName && { full_name: requestedName }),
+        },
+        include: { role: true },
+      });
+    }
+
+    if (!user) {
+      if ((await findUserIdsByEmailInsensitive(email)).length > 0) {
+        // Legacy rows differing only by letter case: don't add a third account next to them.
+        return res.status(409).json({ error: "This email needs attention from support before you can sign in." });
+      }
+      const studentRole = await prisma.role.findFirst({ where: { role_slug: 'student' } });
+      user = await prisma.user.create({
+        data: {
+          email,
+          full_name: requestedName || decoded.name || email.split('@')[0],
+          username: email.split('@')[0] + '_' + Math.random().toString(36).substring(2, 6),
+          auth_provider: 'firebase',
+          email_verified: true,
+          email_verified_at: new Date(),
+          status: 'active',
+          role_id: studentRole?.role_id,
+        },
+        include: { role: true },
+      });
+    }
+
+    user = await grantOwnerAdmin(user);
+
+    if (user.status === 'suspended' || user.status === 'banned') {
+      return res.status(403).json({ error: "Account suspended. Please contact support." });
+    }
+
+    user = await prisma.user.update({
+      where: { user_id: user.user_id },
+      data: { last_login_at: new Date(), failed_login_attempts: 0 },
+      include: { role: true },
+    });
+
+    const token = signSessionToken(user);
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password_hash: _, ...userWithoutPassword } = user;
+    res.json({ token, user: userWithoutPassword });
+  } catch (error) {
+    console.error("Firebase Auth Error:", error);
+    res.status(500).json({ error: "Sign-in failed. Please try again." });
   }
 });
 
@@ -627,21 +781,7 @@ app.post('/api/auth/google', async (req, res) => {
       }) as any;
     }
 
-    // --- AUTO-ADMIN OVERRIDE FOR OWNER ---
-    if (email === 'lxravi100@gmail.com' && (!user!.role || user!.role.role_slug !== 'admin')) {
-      let adminRole = await prisma.role.findUnique({ where: { role_slug: 'admin' } });
-      if (!adminRole) {
-        adminRole = await prisma.role.create({
-          data: { role_name: 'Administrator', role_slug: 'admin', is_system_role: true, priority_level: 100 }
-        });
-      }
-      user = await prisma.user.update({
-        where: { user_id: user!.user_id },
-        data: { role_id: adminRole.role_id },
-        include: { role: true }
-      }) as any;
-    }
-    // -------------------------------------
+    user = await grantOwnerAdmin(user);
 
     if (user!.status === 'suspended' || user!.status === 'banned') {
       return res.status(403).json({ error: "Account suspended. Please contact support." });
@@ -1160,16 +1300,9 @@ app.post('/api/admin/users/:id/reset-plan', authenticateToken, requireRole('admi
     const user = await prisma.user.findUnique({ where: { user_id: id } });
     if (!user) return res.status(404).json({ error: "User not found" });
 
-    let newCredits = 0;
-    if (user.subscription_id && user.subscription_id !== 'plan-free' && user.subscription_id !== 'free') {
-      const plan = await prisma.subscriptionPlan.findUnique({ where: { plan_slug: user.subscription_id } });
-      if (plan) {
-        newCredits = plan.weekly_credits || 0;
-      }
-    } else {
-      // Default free plan credits
-      newCredits = 50; 
-    }
+    // The plan's own weekly allowance (the Free plan's too, as the admin configured it).
+    const plan = await findPlanForSubscription(user.subscription_id);
+    const newCredits = plan ? plan.weekly_credits : 50;
 
     const updated = await prisma.user.update({
       where: { user_id: id },
@@ -1315,20 +1448,26 @@ app.patch('/api/admin/users/:id/subscription', authenticateToken, requireRole('a
     const user = await prisma.user.findUnique({ where: { user_id: id } });
     if (!user) return res.status(404).json({ error: "User not found" });
 
-    const oldSubscription = user.subscription_id;
+    // Only real plans: an unknown id would leave the user on a plan nothing can resolve.
+    // Inactive plans are allowed here on purpose (an admin may keep someone on a retired plan).
+    const sid = String(subscription_id).trim();
+    const plan = await prisma.subscriptionPlan.findFirst({
+      where: { OR: [{ plan_slug: sid.replace(/^plan-/, '') }, { plan_id: sid }] },
+    });
+    if (!plan) return res.status(400).json({ error: `There is no plan "${sid}".` });
 
-    let addedCredits = 0;
-    if (subscription_id && subscription_id !== 'free' && subscription_id !== 'plan-free') {
-      const plan = await prisma.subscriptionPlan.findUnique({ where: { plan_slug: subscription_id } });
-      if (plan) {
-        addedCredits = plan.weekly_credits || 0;
-      }
+    const oldSubscription = user.subscription_id;
+    const currentPlan = await findPlanForSubscription(oldSubscription);
+    if (currentPlan?.plan_id === plan.plan_id) {
+      // Same plan: don't grant its credits a second time.
+      return res.json({ success: true, unchanged: true, user: { user_id: user.user_id, subscription_id: oldSubscription, credit_balance: user.credit_balance } });
     }
+    const addedCredits = plan.plan_slug === 'free' ? 0 : plan.weekly_credits;
 
     const updated = await prisma.user.update({
       where: { user_id: id },
       data: { 
-        subscription_id,
+        subscription_id: plan.plan_slug, // always the slug, whatever form the client sent
         credit_balance: { increment: addedCredits }
       },
       select: { user_id: true, email: true, full_name: true, subscription_id: true, credit_balance: true }
@@ -1630,11 +1769,13 @@ app.post('/api/presets', authenticateToken, async (req: any, res: any) => {
 
     // Get user subscription to check plan
     const user = await prisma.user.findUnique({ where: { user_id: req.user.id } });
-    const isPro = !isFreeSubscription(user?.subscription_id);
+    // Unlimited presets come with the plan's "Custom Presets" feature, as the admin set it.
+    const plan = await findPlanForSubscription(user?.subscription_id);
+    const unlimitedPresets = !!plan?.allows_custom_presets;
 
-    if (!isPro && existingCount >= FREE_PLAN_PRESET_LIMIT) {
+    if (!unlimitedPresets && existingCount >= FREE_PLAN_PRESET_LIMIT) {
       return res.status(403).json({
-        error: `Free plan allows up to ${FREE_PLAN_PRESET_LIMIT} custom presets. Upgrade to Pro for unlimited presets.`
+        error: `Your plan allows up to ${FREE_PLAN_PRESET_LIMIT} custom presets. Upgrade to a plan with Custom Presets for unlimited presets.`
       });
     }
 
@@ -1894,15 +2035,11 @@ app.post('/api/jobs/track', authenticateToken, async (req: any, res: any) => {
 
     if (!user) return res.status(404).json({ error: "User not found" });
 
-    // Fetch active plan
-    let activePlan = null;
-    if (user.subscription_id && user.subscription_id !== 'plan-free' && user.subscription_id !== 'free') {
-      activePlan = await prisma.subscriptionPlan.findUnique({ where: { plan_slug: user.subscription_id } });
-    }
+    // The user's plan, however subscription_id refers to it (slug, uuid or "plan-<slug>").
+    const activePlan = await findPlanForSubscription(user.subscription_id);
+    const backendLimit = activePlan ? activePlan.max_pages_per_file : 40; // no plans seeded at all: Free's default
 
-    const backendLimit = activePlan ? activePlan.max_pages_per_file : 40; // 40 pages limit for Free plan
-
-    // 0 means unlimited in the new tiers for Revision Elite
+    // 0 means unlimited
     if (backendLimit > 0 && pages_processed > backendLimit) {
       return res.status(403).json({
         error: `Limit Exceeded. Your plan allows ${backendLimit} pages, but you requested ${pages_processed}.`
@@ -1983,9 +2120,10 @@ app.post('/api/commerce/buy-credits', authenticateToken, async (req: any, res: a
 
 app.get('/api/subscriptions/plans', async (req: any, res: any) => {
   try {
+    // Inactive plans are included (flagged is_active: false): users already on one still need its
+    // limits, and admins need to see it to reactivate it. Only active plans can be chosen.
     const plans = await prisma.subscriptionPlan.findMany({
-      where: { is_active: true },
-      orderBy: { sort_order: 'asc' }
+      orderBy: [{ sort_order: 'asc' }, { price_monthly: 'asc' }, { plan_name: 'asc' }]
     });
     res.json(plans);
   } catch (error) {
@@ -2096,6 +2234,7 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
 // checked field by field and against business rules on the resulting plan, then audited.
 
 const PLAN_TIERS = ['free', 'pro', 'enterprise'];
+const PLATFORM_CURRENCY = 'INR';
 const MAX_MONEY = 1_000_000;
 
 type PlanFieldRule = (v: any) => { value?: any; error?: string };
@@ -2126,7 +2265,8 @@ const PLAN_FIELD_RULES: Record<string, PlanFieldRule> = {
   plan_tier: v => (PLAN_TIERS.includes(v) ? { value: v } : { error: `Tier must be one of: ${PLAN_TIERS.join(', ')}.` }),
   price_monthly: num(0, MAX_MONEY, 'Monthly price'),
   price_annual: num(0, MAX_MONEY * 12, 'Annual price'),
-  currency_code: v => (typeof v === 'string' && /^[A-Z]{3}$/.test(v) ? { value: v } : { error: 'Currency must be a 3-letter code like INR.' }),
+  // Every price in the app is shown and compared in rupees; a plan in another currency would be mispriced.
+  currency_code: v => (v === PLATFORM_CURRENCY ? { value: v } : { error: `Plan prices are in ${PLATFORM_CURRENCY}; currency must be "${PLATFORM_CURRENCY}".` }),
   max_uploads_per_month: int(0, 1_000_000, 'Uploads per month'),
   max_file_size_mb: int(1, 2048, 'Max file size (MB)'),
   max_pages_per_file: int(0, 100_000, 'Max pages per file'),
@@ -2182,6 +2322,7 @@ function validatePlanInput(body: any, existing: any | null): { data?: any; error
   }
 
   if (!existing) {
+    if (data.currency_code === undefined) data.currency_code = PLATFORM_CURRENCY;
     if (data.plan_name === undefined) errors.push('Plan name is required.');
     if (data.plan_slug === undefined && !errors.some(e => e.startsWith('Slug'))) errors.push('Slug is required.');
     if (data.plan_tier === undefined) errors.push('Tier is required.');
@@ -2207,6 +2348,37 @@ function validatePlanInput(body: any, existing: any | null): { data?: any; error
   return errors.length ? { errors } : { data };
 }
 
+/** Plan names must be unique (case-insensitive): two "Pro" tiers are indistinguishable in every dropdown. */
+async function planNameTaken(name: string, exceptPlanId?: string) {
+  const plans = await prisma.subscriptionPlan.findMany({ select: { plan_id: true, plan_name: true } });
+  return plans.some(p => p.plan_id !== exceptPlanId && p.plan_name.trim().toLowerCase() === name.trim().toLowerCase());
+}
+
+/**
+ * Non-blocking checks across plans: a dearer plan that gives less than a cheaper one is almost
+ * always a typo (e.g. a price entered in dollars). Returned to the admin as warnings.
+ */
+async function planValueWarnings(plan: any): Promise<string[]> {
+  if (!plan.is_active) return [];
+  const others = await prisma.subscriptionPlan.findMany({ where: { is_active: true, NOT: { plan_id: plan.plan_id } } });
+  const pages = (n: number) => (n === 0 ? Infinity : n);
+  const warnings: string[] = [];
+  for (const o of others) {
+    if (o.price_monthly >= plan.price_monthly) continue; // only compare against cheaper plans
+    const worse: string[] = [];
+    if (plan.weekly_credits < o.weekly_credits) worse.push(`fewer weekly credits (${plan.weekly_credits} vs ${o.weekly_credits})`);
+    if (pages(plan.max_pages_per_file) < pages(o.max_pages_per_file)) worse.push(`a lower page limit (${plan.max_pages_per_file || 'Unlimited'} vs ${o.max_pages_per_file || 'Unlimited'})`);
+    if (plan.cost_multiplier > o.cost_multiplier) worse.push(`a higher cost multiplier (${plan.cost_multiplier}x vs ${o.cost_multiplier}x)`);
+    if (worse.length) {
+      warnings.push(`"${plan.plan_name}" (₹${plan.price_monthly}/mo) costs more than "${o.plan_name}" (₹${o.price_monthly}/mo) but has ${worse.join(', ')}.`);
+    }
+  }
+  if (plan.allows_batch_processing && plan.max_batch_size < 2) {
+    warnings.push(`"${plan.plan_name}" has Batch Processing on but a batch size of ${plan.max_batch_size}.`);
+  }
+  return warnings;
+}
+
 /** Users whose subscription points at this plan (stored as slug, legacy "plan-<slug>", or uuid). */
 const countUsersOnPlan = (plan: { plan_slug: string; plan_id: string }) =>
   prisma.user.count({ where: { is_deleted: false, subscription_id: { in: [plan.plan_slug, `plan-${plan.plan_slug}`, plan.plan_id] } } });
@@ -2218,12 +2390,15 @@ app.post('/api/admin/plans', authenticateToken, requireRole('admin'), async (req
     if (await prisma.subscriptionPlan.findUnique({ where: { plan_slug: data.plan_slug } })) {
       return res.status(409).json({ error: `A plan with the slug "${data.plan_slug}" already exists.` });
     }
+    if (await planNameTaken(data.plan_name)) {
+      return res.status(409).json({ error: `A plan named "${data.plan_name}" already exists.` });
+    }
     const plan = await prisma.subscriptionPlan.create({ data });
     await writeAuditLog({
       user_id: req.user.id, action_type: 'CREATE', action_category: 'PLAN', table_name: 'SubscriptionPlan',
       record_id: plan.plan_id, new_values: plan, severity: 'warning'
     });
-    res.json(plan);
+    res.json({ ...plan, warnings: await planValueWarnings(plan) });
   } catch (err: any) {
     console.error("Create plan failed:", err);
     res.status(500).json({ error: "Couldn't create the plan." });
@@ -2236,6 +2411,9 @@ app.patch('/api/admin/plans/:id', authenticateToken, requireRole('admin'), async
     if (!existing) return res.status(404).json({ error: "Plan not found." });
     const { data, errors } = validatePlanInput(req.body, existing);
     if (errors) return res.status(400).json({ error: errors.join(' '), errors });
+    if (data.plan_name !== undefined && await planNameTaken(data.plan_name, existing.plan_id)) {
+      return res.status(409).json({ error: `A plan named "${data.plan_name}" already exists.` });
+    }
     const plan = await prisma.subscriptionPlan.update({ where: { plan_slug: req.params.id }, data });
     const changed = Object.keys(data).filter(k => (existing as any)[k] !== (plan as any)[k]);
     await writeAuditLog({
@@ -2246,7 +2424,7 @@ app.patch('/api/admin/plans/:id', authenticateToken, requireRole('admin'), async
       severity: 'warning',
       notes: `Plan '${plan.plan_slug}' updated: ${changed.join(', ') || 'no changes'}`,
     });
-    res.json(plan);
+    res.json({ ...plan, warnings: await planValueWarnings(plan) });
   } catch (err: any) {
     console.error("Update plan failed:", err);
     res.status(500).json({ error: "Couldn't update the plan." });
@@ -2750,6 +2928,12 @@ async function printStartupDashboard(port: number, mode: string) {
     describeMailer()
   );
   statusRow(
+    firebaseEnabled() ? ok : warn,
+    'Firebase Auth',
+    firebaseEnabled() ? `${c.green}Configured${c.reset}` : `${c.yellow}Off${c.reset}`,
+    describeFirebase()
+  );
+  statusRow(
     stripeKey ? ok : warn,
     'Stripe Webhooks',
     stripeKey ? `${c.green}Configured${c.reset}` : `${c.yellow}Offline${c.reset}`,
@@ -2937,8 +3121,11 @@ async function setupVite() {
     ];
     for (const p of plans) {
       // Create missing plans only: overwriting on every boot silently undid admins' edits.
-      await prisma.subscriptionPlan.upsert({ where: { plan_slug: p.plan_slug }, update: {}, create: p });
+      await prisma.subscriptionPlan.upsert({ where: { plan_slug: p.plan_slug }, update: {}, create: { ...p, currency_code: PLATFORM_CURRENCY } });
     }
+    // Prices were always shown and charged as rupees, but rows defaulted to "USD". Relabel them once;
+    // nothing else reads currency_code, so no price changes.
+    await prisma.subscriptionPlan.updateMany({ where: { NOT: { currency_code: PLATFORM_CURRENCY } }, data: { currency_code: PLATFORM_CURRENCY } });
 
     // Seed Coupons (Exact PRD Implementation)
     const coupons = [

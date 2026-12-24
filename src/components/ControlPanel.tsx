@@ -34,7 +34,8 @@ interface ControlPanelProps {
   loading: boolean;
   uploadProgress: number;
   onApplyPreset: (preset: PresetMode) => void;
-  isFreePlan?: boolean;
+  /** The user's plan doesn't include Watermark Customization. */
+  watermarkLocked?: boolean;
 }
 
 const StepperInput = ({
@@ -82,7 +83,7 @@ export default function ControlPanel({
   loading,
   uploadProgress,
   onApplyPreset,
-  isFreePlan,
+  watermarkLocked,
 }: ControlPanelProps) {
   const { isAuthenticated, authFetch, openAuthModal } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -682,12 +683,12 @@ export default function ControlPanel({
 
         {/* Watermarking Controls */}
         <div className="border-t border-gray-50 pt-3 flex flex-col gap-3 relative">
-          {isFreePlan && (
+          {watermarkLocked && (
             <div className="absolute inset-0 top-3 z-10 flex items-center justify-center rounded-lg border-2 border-dashed border-amber-300 bg-transparent cursor-not-allowed group">
               <div className="bg-white p-2 rounded-xl shadow-md border border-amber-100 text-center flex flex-col items-center opacity-0 group-hover:opacity-100 transition-opacity duration-300 absolute">
                 <Lock size={16} className="text-amber-500 mb-0.5" />
-                <p className="text-[10px] font-bold text-slate-700">Pro Feature</p>
-                <p className="text-[9px] text-slate-500">Upgrade to customize or remove watermarks.</p>
+                <p className="text-[10px] font-bold text-slate-700">Not in your plan</p>
+                <p className="text-[9px] text-slate-500">Upgrade to a plan with Watermark Customization.</p>
               </div>
             </div>
           )}

@@ -44,16 +44,7 @@ import { Agentation } from "agentation";
 import { usePdfThumbnails } from "./utils/usePdfThumbnails";
 import { CinematicFooter } from "./components/ui/motion-footer";
 import { getPDFFromDB, savePDFToDB } from "./utils/indexedDB";
-
-const fallbackPlan: SubscriptionPlan = {
-  id: "free",
-  name: "Free Student",
-  pricePerMonth: 0,
-  description: "",
-  features: [],
-  maxPagesLimit: 30,
-  costMultiplier: 1.0
-};
+import { usePlans } from "./plans/PlansContext";
 
 const DEFAULT_CONFIG: ImpositionConfig = {
   preset: "lecture",
@@ -166,9 +157,10 @@ export default function App() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [isPlanModalOpen, setIsPlanModalOpen] = useState(false);
-  // Derived from the logged-in user's subscription (see effect below). Admins can still
-  // simulate another plan from the Admin Console until their session changes.
-  const [currentPlanId, setCurrentPlanId] = useState<string>("free");
+  // Plans and the user's real plan come from PlansProvider (one source for every screen).
+  // There is no simulated plan: admins test a tier by assigning it to themselves in User Management.
+  const { plans: subscriptionPlans, currentPlan } = usePlans();
+  const currentPlanId = currentPlan.id;
 
   const mobileMenuRef = useRef<HTMLDivElement>(null);
   const mobileMenuToggleRef = useRef<HTMLButtonElement>(null);
@@ -204,66 +196,7 @@ export default function App() {
   // USER STATS
   const [userStats, setUserStats] = useState<{ total_pages_processed: number; total_paper_saved: number } | null>(null);
 
-  // SUBSCRIPTION & COUPON STATES
-  const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
-
-  // Fetch Plans from Backend
-  useEffect(() => {
-    const fetchPlans = async () => {
-      try {
-        const res = await fetch('/api/subscriptions/plans');
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.length > 0) {
-            // Map backend schema to frontend interface
-            const mappedPlans: SubscriptionPlan[] = data.map((p: any) => ({
-              id: p.plan_slug,
-              dbId: p.plan_id,
-              name: p.plan_name,
-              pricePerMonth: p.price_monthly,
-              description: p.description || "",
-              features: [
-                p.allows_watermark_removal ? "Watermark Customization" : "",
-                p.allows_custom_presets ? "Custom Presets" : "",
-                p.allows_priority_processing ? "Priority Processing" : "",
-                p.allows_batch_processing ? "Batch Processing" : ""
-              ].filter(Boolean),
-              maxPagesLimit: p.max_pages_per_file,
-              costMultiplier: p.plan_tier === 'free' ? 1.0 : p.plan_tier === 'pro' ? 0.85 : 0.70,
-              maxFileSizeMb: p.max_file_size_mb,
-              maxUploadsPerMonth: p.max_uploads_per_month,
-              weeklyCredits: p.weekly_credits,
-              allowsWatermarkRemoval: p.allows_watermark_removal,
-              allowsBatchProcessing: p.allows_batch_processing,
-              maxBatchSize: p.max_batch_size,
-              isActive: p.is_active
-            }));
-            
-            // Ensure features has at least one item
-            mappedPlans.forEach(p => {
-              if (p.features.length === 0) p.features = ["Standard features"];
-            });
-            
-            setSubscriptionPlans(mappedPlans);
-          }
-        }
-      } catch (err) {
-        console.error("Failed to fetch plans from backend", err);
-      }
-    };
-    fetchPlans();
-  }, []);
-
-  // Tier always follows the session: the user's subscription when logged in, free otherwise.
-  // (user.subscription_id holds a plan slug for admin-assigned plans and a plan uuid for self-selected ones.)
-  useEffect(() => {
-    if (!tier) {
-      setCurrentPlanId("free");
-      return;
-    }
-    const match = subscriptionPlans.find(p => p.id === tier || p.dbId === tier || `plan-${p.id}` === tier);
-    setCurrentPlanId(match ? match.id : tier.replace(/^plan-/, ""));
-  }, [tier, subscriptionPlans]);
+  // SUBSCRIPTION & COUPON STATES (plans themselves live in PlansProvider)
 
   // Fetch User Stats
   useEffect(() => {
@@ -310,7 +243,7 @@ export default function App() {
     }
   }, [isAuthenticated]);
 
-  const activePlanName = (subscriptionPlans.find(p => p.id === currentPlanId)?.name || "Free").toUpperCase();
+  const activePlanName = currentPlan.name.toUpperCase();
 
   // Plans can only be changed by a logged-in user; guests log in first, then see the plans.
   const openPlans = () => {
@@ -464,10 +397,9 @@ export default function App() {
             const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
             const pCount = pdfDoc.getPageCount();
             
-            // Check active plan constraint and warn
-            const activePlan = subscriptionPlans.find(p => p.id === currentPlanId) || subscriptionPlans[0] || fallbackPlan;
-            if (activePlan.maxPagesLimit > 0 && pCount > activePlan.maxPagesLimit) {
-              alert(`File Limit Warning: This document contains ${pCount} pages, which exceeds your active subscription plan "${activePlan.name}" limit of ${activePlan.maxPagesLimit} pages. You can view the file details, but to compile and download its imposition plate, you must switch your simulated plan in the "System Admin Console" tab or reduce pages in the subset selector!`);
+            // Warn early when the file is over the plan's page limit (0 = unlimited).
+            if (currentPlan.maxPagesLimit > 0 && pCount > currentPlan.maxPagesLimit) {
+              alert(`File Limit Warning: This document has ${pCount} pages, but your plan "${currentPlan.name}" allows ${currentPlan.maxPagesLimit} pages per run. You can preview it, but to download it, choose fewer pages in the page selector or upgrade your plan (Tier: Change in the top bar).`);
             }
 
             setPdfFileBytes(bytes);
@@ -599,11 +531,10 @@ export default function App() {
       return;
     }
 
-    // Validate subscription plan page limit before processing
-    const activePlan = subscriptionPlans.find(p => p.id === currentPlanId) || subscriptionPlans[0] || fallbackPlan;
+    // Validate subscription plan page limit before processing (the server checks again).
     const targetPageCount = pdfMetadata ? pdfMetadata.pageCount : 16;
-    if (activePlan.maxPagesLimit > 0 && targetPageCount > activePlan.maxPagesLimit) {
-      alert(`Access Blocked: Your active student subscription plan ("${activePlan.name}") covers up to ${activePlan.maxPagesLimit} pages. Your file contains ${targetPageCount} pages. Please switch your active plan in the "System Admin Console" to double your limits!`);
+    if (currentPlan.maxPagesLimit > 0 && targetPageCount > currentPlan.maxPagesLimit) {
+      alert(`Access Blocked: Your plan "${currentPlan.name}" allows up to ${currentPlan.maxPagesLimit} pages per run, and this file has ${targetPageCount}. Choose fewer pages, or upgrade your plan (Tier: Change in the top bar).`);
       return;
     }
 
@@ -932,12 +863,8 @@ export default function App() {
       {viewMode === "admin-console" && isAdmin(currentUser) ? (
         <div className="flex-1 w-full max-w-7xl mx-auto p-4 sm:p-6 animate-fade-in">
           <AdminPanel
-            subscriptionPlans={subscriptionPlans}
-            setSubscriptionPlans={setSubscriptionPlans}
             couponCodes={couponCodes}
             setCouponCodes={setCouponCodes}
-            currentPlanId={currentPlanId}
-            setCurrentPlanId={setCurrentPlanId}
             authToken={authToken}
           />
         </div>
@@ -965,7 +892,7 @@ export default function App() {
               loading={uploadLoading}
               uploadProgress={uploadProgress}
               onApplyPreset={handleApplyPreset}
-              isFreePlan={currentPlanId === 'free' || !currentPlanId || (subscriptionPlans.find(p => p.id === currentPlanId) || fallbackPlan).pricePerMonth === 0}
+              watermarkLocked={!currentPlan.allowsWatermarkRemoval}
             />
             
             <PdfPreview pdfFileBytes={pdfFileBytes} />
@@ -1100,9 +1027,8 @@ export default function App() {
              setIsPlanModalOpen(false);
              setSubscriptionCoupon(null);
           }}
-          onPlanSelected={(planId) => {
-            setCurrentPlanId(planId);
-            void refreshUser(); // pull the new subscription into the session
+          onPlanSelected={() => {
+            void refreshUser(); // the new subscription comes back with the user; the tier follows it
             setIsPlanModalOpen(false);
             setSubscriptionCoupon(null);
           }}

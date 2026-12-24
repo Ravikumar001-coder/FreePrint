@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { googleLogout } from "@react-oauth/google";
 import { useToast } from "../components/ui/toast";
+import {
+  FIREBASE_ENABLED, firebaseSignUp, firebaseSignIn, firebaseVerifiedToken, firebaseResendVerification,
+  firebaseSendPasswordReset, firebaseSignOut, firebaseErrorMessage, firebaseErrorCode, isFirebaseCredentialError,
+} from "./firebase";
 
 /**
  * Single source of truth for authentication.
@@ -11,13 +15,15 @@ import { useToast } from "../components/ui/toast";
  * "Tier: REVISION ELITE" while the rest of the UI thought you were logged out).
  */
 
-export type AuthMode = "login" | "register" | "verify-email" | "forgot-password" | "reset-password";
+export type AuthMode = "login" | "register" | "verify-email" | "check-inbox" | "forgot-password" | "reset-password";
 
-/** Result of a step that needs the emailed code (sign-up, or login to an unverified account). */
+/** Result of a step that needs the email confirmed (sign-up, or login to an unverified account). */
 export interface VerificationPending {
   email: string;
   message: string;
-  /** Opaque token from register/login; required to verify or resend (stops strangers burning the limits). */
+  /** "code": type the emailed 6-digit code. "link": click the Firebase link in the email. */
+  method: "code" | "link";
+  /** Code method only: opaque token from register/login, required to verify or resend. */
   token: string;
   /** Only on development servers without SMTP: the code, so it can be filled in. */
   devCode?: string;
@@ -72,6 +78,11 @@ interface AuthContextValue {
   register: (name: string, email: string, password: string) => Promise<VerificationPending>;
   verifyEmail: (email: string, code: string, token: string) => Promise<void>;
   resendVerification: (email: string, token: string) => Promise<{ message: string; devCode?: string; token: string }>;
+  /** Link method: finishes sign-in once the link was clicked. Resolves false if it hasn't been yet. */
+  completeLinkVerification: () => Promise<boolean>;
+  resendVerificationLink: () => Promise<void>;
+  /** True when email/password accounts go through Firebase (verification and reset by emailed link). */
+  usesEmailLinks: boolean;
   loginWithGoogle: (credential: string) => Promise<void>;
   requestPasswordReset: (email: string) => Promise<{ message: string; devResetToken?: string }>;
   resetPassword: (token: string, newPassword: string) => Promise<string>;
@@ -131,6 +142,15 @@ function toAuthError(res: Response, data: any, fallback: string): AuthError {
   }
   return new AuthError(serverMsg || fallback, res.status, typeof data?.code === "string" ? data.code : undefined, data);
 }
+
+/** Firebase SDK errors become AuthErrors with a readable message; everything else passes through. */
+function fromFirebase(err: unknown): unknown {
+  if (err instanceof AuthError) return err;
+  const code = firebaseErrorCode(err);
+  return code ? new AuthError(firebaseErrorMessage(err), undefined, code) : new AuthError(NETWORK_ERROR_MESSAGE);
+}
+
+const linkPending = (email: string, message: string): VerificationPending => ({ email, message, method: "link", token: "" });
 
 async function postJson(url: string, body: unknown, fallback: string): Promise<any> {
   let res: Response;
@@ -214,6 +234,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       /* Google script may not be loaded */
     }
+    void firebaseSignOut();
   }, [setSession]);
 
   const openAuthModal = useCallback((options: OpenAuthModalOptions = {}) => {
@@ -288,7 +309,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const firstName = (user: AuthUser) => (user.full_name || user.username || "").split(" ")[0];
 
-  const login = useCallback(async (email: string, password: string) => {
+  // Name typed at sign-up, sent along when the verified Firebase account is first exchanged.
+  const signUpNameRef = useRef("");
+
+  /** Exchange a verified Firebase ID token for this app's session. */
+  const exchangeFirebaseToken = useCallback(async (idToken: string, greeting: (name: string) => string) => {
+    const data = await postJson("/api/auth/firebase", { id_token: idToken, name: signUpNameRef.current }, "Login failed. Please try again.");
+    signUpNameRef.current = "";
+    void firebaseSignOut(); // our own token is the session from here on
+    completeAuth(data.token, data.user, greeting(firstName(data.user)));
+  }, [completeAuth]);
+
+  const legacyLogin = useCallback(async (email: string, password: string) => {
     try {
       const data = await postJson("/api/auth/login", { email, password }, "Login failed. Please try again.");
       const name = firstName(data.user);
@@ -296,23 +328,91 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       if (err instanceof AuthError && err.code === "EMAIL_NOT_VERIFIED") {
         const pending: VerificationPending = {
-          email: err.data?.email || email, message: err.message, token: err.data?.verification_token || "", devCode: err.data?.dev_code,
+          email: err.data?.email || email, message: err.message, method: "code", token: err.data?.verification_token || "", devCode: err.data?.dev_code,
         };
         throw new AuthError(err.message, err.status, err.code, pending);
+      }
+      if (err instanceof AuthError && err.code === "FIREBASE_MIGRATION_REQUIRED") {
+        // An account from before email verification, password just confirmed by the server.
+        // Create its Firebase twin with the same password and send the verification link.
+        try {
+          await firebaseSignUp(email, password, "");
+        } catch (fbErr) {
+          if (firebaseErrorCode(fbErr) === "auth/email-already-in-use") {
+            throw new AuthError("This email has a newer sign-in with a different password. Use \"Forgot your password?\" to reset it.");
+          }
+          throw fromFirebase(fbErr);
+        }
+        throw new AuthError("Please verify your email first.", 403, "EMAIL_NOT_VERIFIED",
+          linkPending(email, `Please verify your email first. We sent a verification link to ${email}.`));
       }
       throw err;
     }
   }, [completeAuth]);
 
+  const login = useCallback(async (email: string, password: string) => {
+    if (!FIREBASE_ENABLED) return legacyLogin(email, password);
+    let result: Awaited<ReturnType<typeof firebaseSignIn>>;
+    try {
+      result = await firebaseSignIn(email, password);
+    } catch (err) {
+      if (!isFirebaseCredentialError(err)) throw fromFirebase(err);
+      // Not a Firebase account (or wrong password): accounts made before Firebase still sign in here.
+      try {
+        return await legacyLogin(email, password);
+      } catch (legacyErr) {
+        if (legacyErr instanceof AuthError && legacyErr.status === 400) throw new AuthError("Incorrect email or password.", 400);
+        throw legacyErr;
+      }
+    }
+    if (!result.verified) {
+      throw new AuthError("Please verify your email first.", 403, "EMAIL_NOT_VERIFIED",
+        linkPending(email, `Please verify your email first. We sent a new verification link to ${email}.`));
+    }
+    await exchangeFirebaseToken(result.idToken, name => (name ? `Welcome back, ${name}!` : "Welcome back!"));
+  }, [legacyLogin, exchangeFirebaseToken]);
+
   // Sign-up never starts a session: the emailed code must be confirmed first.
   const register = useCallback(async (name: string, email: string, password: string): Promise<VerificationPending> => {
+    if (FIREBASE_ENABLED) {
+      // Catch typos like "gmial.con" before creating anything; the link itself proves ownership.
+      await postJson("/api/auth/check-email", { email }, "Please enter a valid email address.");
+      try {
+        await firebaseSignUp(email, password, name);
+      } catch (err) {
+        throw fromFirebase(err);
+      }
+      signUpNameRef.current = name;
+      return linkPending(email, `We sent a verification link to ${email}.`);
+    }
     const data = await postJson("/api/auth/register", { name, email, password }, "Sign-up failed. Please try again.");
     return {
       email: data.email || email,
       message: data.message || `We sent a 6-digit code to ${email}.`,
+      method: "code",
       token: data.verification_token || "",
       devCode: data.dev_code,
     };
+  }, []);
+
+  const completeLinkVerification = useCallback(async () => {
+    let idToken: string | null;
+    try {
+      idToken = await firebaseVerifiedToken();
+    } catch (err) {
+      throw fromFirebase(err);
+    }
+    if (!idToken) return false;
+    await exchangeFirebaseToken(idToken, name => (name ? `Email verified. Welcome, ${name}!` : "Email verified. Welcome to DuplexPro!"));
+    return true;
+  }, [exchangeFirebaseToken]);
+
+  const resendVerificationLink = useCallback(async () => {
+    try {
+      await firebaseResendVerification();
+    } catch (err) {
+      throw fromFirebase(err);
+    }
   }, []);
 
   const verifyEmail = useCallback(async (email: string, code: string, token: string) => {
@@ -333,6 +433,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [completeAuth]);
 
   const requestPasswordReset = useCallback(async (email: string) => {
+    if (FIREBASE_ENABLED) {
+      try {
+        await firebaseSendPasswordReset(email);
+      } catch (err) {
+        throw fromFirebase(err);
+      }
+      return {
+        message: "If an account exists for that email, we've sent a reset link. Open it, choose a new password, then log in here. "
+          + "No email after a few minutes? Your account may be older: sign up again with the same email to recover it; your plan and credits are kept.",
+      };
+    }
     const data = await postJson("/api/auth/forgot-password", { email }, "Couldn't send the reset link. Please try again.");
     return {
       message: data.message || "If that email is registered, a reset link has been sent.",
@@ -442,6 +553,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     register,
     verifyEmail,
     resendVerification,
+    completeLinkVerification,
+    resendVerificationLink,
+    usesEmailLinks: FIREBASE_ENABLED,
     loginWithGoogle,
     requestPasswordReset,
     resetPassword,
@@ -452,7 +566,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     authModal,
     openAuthModal,
     closeAuthModal,
-  }), [session, user, isAuthenticated, isLoading, roleSlug, login, register, verifyEmail, resendVerification, loginWithGoogle, requestPasswordReset,
+  }), [session, user, isAuthenticated, isLoading, roleSlug, login, register, verifyEmail, resendVerification, completeLinkVerification, resendVerificationLink, loginWithGoogle, requestPasswordReset,
     resetPassword, logout, refreshUser, updateUser, authFetch, authModal, openAuthModal, closeAuthModal]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

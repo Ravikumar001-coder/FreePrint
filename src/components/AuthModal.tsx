@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Mail, Lock, User, Loader2, X, AlertCircle, CheckCircle2, Eye, EyeOff, KeyRound, ShieldCheck } from "lucide-react";
+import { Mail, MailCheck, Lock, User, Loader2, X, AlertCircle, CheckCircle2, Eye, EyeOff, KeyRound, ShieldCheck } from "lucide-react";
 import { GoogleLogin } from "@react-oauth/google";
 import { useAuth, AuthMode, AuthError, NETWORK_ERROR_MESSAGE, VerificationPending } from "../auth/AuthContext";
 import { GOOGLE_ENABLED } from "../auth/config";
@@ -7,6 +7,9 @@ import { GOOGLE_ENABLED } from "../auth/config";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MIN_PASSWORD = 8;
 const RESEND_COOLDOWN_S = 60;
+/** While the "check your inbox" step is open, look for the clicked link this often, for this long. */
+const LINK_POLL_MS = 5000;
+const LINK_POLL_FOR_MS = 15 * 60 * 1000;
 
 type FieldName = "name" | "email" | "password" | "resetToken" | "code";
 type FieldErrors = Partial<Record<FieldName, string>>;
@@ -22,12 +25,14 @@ const COPY: Record<AuthMode, { title: string; subtitle: string; submit: string }
   login: { title: "Welcome Back", subtitle: "Log in to continue your printing tasks.", submit: "Log In" },
   register: { title: "Create Account", subtitle: "Register to unlock free PDF processing.", submit: "Sign Up" },
   "verify-email": { title: "Verify Your Email", subtitle: "Enter the 6-digit code we emailed you.", submit: "Verify Email" },
-  "forgot-password": { title: "Reset Password", subtitle: "Enter your email to receive a password reset link.", submit: "Send Reset Link" },
+  "check-inbox": { title: "Check Your Inbox", subtitle: "Click the verification link we emailed you, then come back here.", submit: "I've Verified My Email" },
+  "forgot-password": { title: "Reset Password", subtitle: "Enter your email and we'll send you a link to choose a new password.", submit: "Send Reset Link" },
   "reset-password": { title: "Set New Password", subtitle: "Enter the reset code from your email and choose a new password.", submit: "Update Password" },
 };
 
 function validate(mode: AuthMode, v: { name: string; email: string; password: string; resetToken: string; code: string }): FieldErrors {
   const errors: FieldErrors = {};
+  if (mode === "check-inbox") return errors;
   if (mode === "verify-email") {
     if (!/^\d{6}$/.test(v.code)) errors.code = "Enter the 6-digit code from your email.";
     return errors;
@@ -71,7 +76,10 @@ export default function AuthModal() {
 }
 
 function AuthDialog() {
-  const { authModal, closeAuthModal, login, register, verifyEmail, resendVerification, loginWithGoogle, requestPasswordReset, resetPassword } = useAuth();
+  const {
+    authModal, closeAuthModal, login, register, verifyEmail, resendVerification, completeLinkVerification, resendVerificationLink,
+    usesEmailLinks, loginWithGoogle, requestPasswordReset, resetPassword,
+  } = useAuth();
   const ids = useId();
   const [mode, setMode] = useState<AuthMode>(authModal.mode);
   const [name, setName] = useState("");
@@ -91,6 +99,9 @@ function AuthDialog() {
   const [resendIn, setResendIn] = useState(0);
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+  /** A link check (automatic or the button) is in flight; never run two at once. */
+  const checkingLinkRef = useRef(false);
   const googleBoxRef = useRef<HTMLDivElement>(null);
   const fieldRefs = {
     name: useRef<HTMLInputElement>(null),
@@ -157,6 +168,7 @@ function AuthDialog() {
   useEffect(() => {
     const target = mode === "register" ? fieldRefs.name
       : mode === "verify-email" ? fieldRefs.code
+      : mode === "check-inbox" ? submitRef
       : mode === "reset-password" ? (resetToken ? fieldRefs.password : fieldRefs.resetToken)
       : fieldRefs.email;
     target.current?.focus();
@@ -188,6 +200,26 @@ function AuthDialog() {
     const t = setTimeout(() => setResendIn(s => s - 1), 1000);
     return () => clearTimeout(t);
   }, [resendIn]);
+
+  // Check-inbox step: notice the clicked link without the user having to press anything.
+  const completeLinkRef = useRef(completeLinkVerification);
+  completeLinkRef.current = completeLinkVerification;
+  useEffect(() => {
+    if (mode !== "check-inbox") return;
+    const started = Date.now();
+    const id = setInterval(async () => {
+      if (busyRef.current || checkingLinkRef.current || Date.now() - started > LINK_POLL_FOR_MS) return;
+      checkingLinkRef.current = true;
+      try {
+        await completeLinkRef.current(); // closes the modal once verified
+      } catch {
+        /* the button shows errors; keep waiting quietly */
+      } finally {
+        checkingLinkRef.current = false;
+      }
+    }, LINK_POLL_MS);
+    return () => clearInterval(id);
+  }, [mode]);
 
   const switchMode = (next: AuthMode) => {
     setMode(next);
@@ -223,6 +255,16 @@ function AuthDialog() {
         startVerification(await register(name.trim(), cleanEmail, password));
       } else if (mode === "verify-email") {
         await verifyEmail(verifyEmailAddr, code, verifyToken);
+      } else if (mode === "check-inbox") {
+        if (checkingLinkRef.current) return; // an automatic check is already finishing
+        checkingLinkRef.current = true;
+        try {
+          if (!(await completeLinkVerification())) {
+            setFormError("Not verified yet. Open the link in the email we sent you, then press the button again.");
+          }
+        } finally {
+          checkingLinkRef.current = false;
+        }
       } else if (mode === "forgot-password") {
         const result = await requestPasswordReset(cleanEmail);
         if (result.devResetToken) {
@@ -244,6 +286,13 @@ function AuthDialog() {
         startVerification(err.data as VerificationPending);
         return;
       }
+      if (mode === "check-inbox" && err instanceof AuthError && err.code === "auth/no-current-user") {
+        // The in-memory Firebase sign-in is gone (it never survives a reload): log in to finish.
+        switchMode("login");
+        setEmail(verifyEmailAddr);
+        setFormError("Please log in to finish verifying your email.");
+        return;
+      }
       setFormError(messageOf(err));
       if (mode === "login") {
         setPassword("");
@@ -259,6 +308,13 @@ function AuthDialog() {
 
   // Move to the code step (after sign-up, or a login to an unverified account).
   const startVerification = (pending: VerificationPending) => {
+    if (pending.method === "link") {
+      switchMode("check-inbox");
+      setVerifyEmailAddr(pending.email);
+      setResendIn(RESEND_COOLDOWN_S);
+      setNotice(`${pending.message} It can take a minute; check your spam folder too. This window continues by itself once you've clicked the link.`);
+      return;
+    }
     switchMode("verify-email");
     setVerifyEmailAddr(pending.email);
     setVerifyToken(pending.token);
@@ -277,6 +333,12 @@ function AuthDialog() {
     setNotice(null);
     setSubmitting("resend");
     try {
+      if (mode === "check-inbox") {
+        await resendVerificationLink();
+        setResendIn(RESEND_COOLDOWN_S);
+        setNotice(`A new verification link is on its way to ${verifyEmailAddr}.`);
+        return;
+      }
       const result = await resendVerification(verifyEmailAddr, verifyToken);
       setVerifyToken(result.token);
       setResendIn(RESEND_COOLDOWN_S);
@@ -365,6 +427,7 @@ function AuthDialog() {
           <p id={descId} className="text-sm text-slate-500 mb-6">
             {mode === "login" && authModal.reason ? authModal.reason
               : mode === "verify-email" && verifyEmailAddr ? <>Enter the 6-digit code we emailed to <b className="text-slate-700 break-all">{verifyEmailAddr}</b>.</>
+              : mode === "check-inbox" && verifyEmailAddr ? <>Click the verification link we emailed to <b className="text-slate-700 break-all">{verifyEmailAddr}</b>, then come back here.</>
               : copy.subtitle}
           </p>
 
@@ -383,6 +446,17 @@ function AuthDialog() {
           )}
 
           <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
+            {mode === "check-inbox" && (
+              <div className="flex flex-col items-center gap-2 py-2 text-center" aria-hidden="true">
+                <div className="w-14 h-14 rounded-full bg-indigo-50 flex items-center justify-center">
+                  <MailCheck size={28} className="text-indigo-600" />
+                </div>
+                <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                  <Loader2 size={11} className="animate-spin" /> Waiting for you to click the link…
+                </p>
+              </div>
+            )}
+
             {mode === "register" && (
               <div>
                 <label htmlFor={`${ids}-name`} className="sr-only">Full name</label>
@@ -429,7 +503,7 @@ function AuthDialog() {
               </div>
             )}
 
-            {mode !== "reset-password" && mode !== "verify-email" && (
+            {mode !== "reset-password" && mode !== "verify-email" && mode !== "check-inbox" && (
               <div>
                 <label htmlFor={`${ids}-email`} className="sr-only">Email address</label>
                 <div className="relative">
@@ -477,7 +551,7 @@ function AuthDialog() {
               </div>
             )}
 
-            {mode !== "forgot-password" && mode !== "verify-email" && (
+            {mode !== "forgot-password" && mode !== "verify-email" && mode !== "check-inbox" && (
               <div>
                 <label htmlFor={`${ids}-password`} className="sr-only">{mode === "reset-password" ? "New password" : "Password"}</label>
                 <div className="relative">
@@ -539,17 +613,18 @@ function AuthDialog() {
             )}
 
             <button
+              ref={submitRef}
               type="submit"
               disabled={busy}
               aria-busy={submitting === "form"}
               className="w-full bg-indigo-600 text-white rounded-xl py-2.5 font-bold text-sm hover:bg-indigo-700 disabled:opacity-70 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-all cursor-pointer"
             >
               {submitting === "form" && <Loader2 size={16} className="animate-spin" />}
-              {submitting === "form" ? (mode === "forgot-password" ? "Sending…" : mode === "reset-password" ? "Updating…" : mode === "register" ? "Creating account…" : mode === "verify-email" ? "Verifying…" : "Logging in…") : copy.submit}
+              {submitting === "form" ? (mode === "forgot-password" ? "Sending…" : mode === "reset-password" ? "Updating…" : mode === "register" ? "Creating account…" : mode === "verify-email" ? "Verifying…" : mode === "check-inbox" ? "Checking…" : "Logging in…") : copy.submit}
             </button>
           </form>
 
-          {mode === "verify-email" && (
+          {(mode === "verify-email" || mode === "check-inbox") && (
             <div className="mt-3 text-center text-xs text-slate-500">
               Didn't get it?{" "}
               <button
@@ -558,12 +633,12 @@ function AuthDialog() {
                 onClick={handleResend}
                 disabled={busy || resendIn > 0}
               >
-                {submitting === "resend" ? "Sending…" : resendIn > 0 ? `Resend code in ${resendIn}s` : "Resend code"}
+                {submitting === "resend" ? "Sending…" : `Resend ${mode === "check-inbox" ? "link" : "code"}${resendIn > 0 ? ` in ${resendIn}s` : ""}`}
               </button>
             </div>
           )}
 
-          {mode === "forgot-password" && (
+          {mode === "forgot-password" && !usesEmailLinks && (
             <div className="mt-3 text-center">
               <button
                 type="button"
@@ -617,7 +692,7 @@ function AuthDialog() {
               </>
             ) : (
               <>
-                {mode === "register" ? "Already have an account?" : mode === "verify-email" ? "Wrong email or already verified?" : "Remembered your password?"}{" "}
+                {mode === "register" ? "Already have an account?" : mode === "verify-email" || mode === "check-inbox" ? "Wrong email or already verified?" : "Remembered your password?"}{" "}
                 <button type="button" disabled={busy} className="text-indigo-600 font-bold hover:underline cursor-pointer" onClick={() => switchMode("login")}>
                   Log in here
                 </button>

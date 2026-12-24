@@ -36,37 +36,27 @@ import {
   ChevronDown,
   ChevronUp
 } from "lucide-react";
-import { SubscriptionPlan, CouponCode } from "../types";
+import { CouponCode } from "../types";
+import { usePlans } from "../plans/PlansContext";
+import { useAuth } from "../auth/AuthContext";
+import PlanTiersSection from "./admin/PlanTiersSection";
 
 interface AdminPanelProps {
-  subscriptionPlans: SubscriptionPlan[];
-  setSubscriptionPlans: React.Dispatch<React.SetStateAction<SubscriptionPlan[]>>;
   couponCodes: CouponCode[];
   setCouponCodes: React.Dispatch<React.SetStateAction<CouponCode[]>>;
-  currentPlanId: string;
-  setCurrentPlanId: (id: string) => void;
   authToken: string | null;
 }
 
 export default function AdminPanel({
-  subscriptionPlans,
-  setSubscriptionPlans,
   couponCodes,
   setCouponCodes,
-  currentPlanId,
-  setCurrentPlanId,
   authToken
 }: AdminPanelProps) {
-  // New Plan Form States
-  const [showAddPlan, setShowAddPlan] = useState(false);
-  const [newPlanName, setNewPlanName] = useState("");
-  const [newPlanPrice, setNewPlanPrice] = useState(0);
-  const [newPlanDesc, setNewPlanDesc] = useState("");
-  const [newPlanLimit, setNewPlanLimit] = useState(100);
-  const [newPlanMultiplier, setNewPlanMultiplier] = useState(0.8);
-  const [newWeeklyCredits, setNewWeeklyCredits] = useState(500);
-  const [newPlanFeature, setNewPlanFeature] = useState("");
-  const [newPlanFeatures, setNewPlanFeatures] = useState<string[]>([]);
+  // Plans come from PlansProvider; the tier editor lives in PlanTiersSection.
+  const { plans: subscriptionPlans, resolvePlan } = usePlans();
+  const { user: me, refreshUser } = useAuth();
+  /** The plan id a user is on, however their subscription_id refers to it (unknown ids count as Free). */
+  const planIdOf = (u: any) => resolvePlan(u.subscription_id)?.id ?? 'free';
 
   // New Coupon Form States
   const [showAddCoupon, setShowAddCoupon] = useState(false);
@@ -79,15 +69,6 @@ export default function AdminPanel({
   const [includeDiscount, setIncludeDiscount] = useState(true);
   const [includeCredits, setIncludeCredits] = useState(false);
   const [newFreeCredits, setNewFreeCredits] = useState(100);
-
-  // Editing state
-  const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
-  const [editingPlanName, setEditingPlanName] = useState("");
-  const [editingPlanPrice, setEditingPlanPrice] = useState(0);
-  const [editingPlanDesc, setEditingPlanDesc] = useState("");
-  const [editingPlanLimit, setEditingPlanLimit] = useState(100);
-  const [editingPlanMultiplier, setEditingPlanMultiplier] = useState(1.0);
-  const [editingWeeklyCredits, setEditingWeeklyCredits] = useState(500);
 
   // Status message
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -267,8 +248,10 @@ export default function AdminPanel({
         body: JSON.stringify({ subscription_id })
       });
       if (res.ok) {
-        triggerToast(`User subscription updated successfully.`);
+        const d = await res.json().catch(() => ({}));
+        triggerToast(d.unchanged ? `That user is already on this plan.` : `User subscription updated successfully.`);
         await fetchUsers();
+        if (userId === me?.user_id) await refreshUser(); // your own header tier and credits follow
       } else {
         const d = await res.json();
         triggerToast(`Error: ${d.error || 'Failed to update subscription.'}`);
@@ -369,7 +352,7 @@ export default function AdminPanel({
                           u.username?.toLowerCase().includes(userSearch.toLowerCase());
     
     const matchesRole = userRoleFilter === 'all' || (u.role?.role_slug || 'student') === userRoleFilter;
-    const matchesPlan = userPlanFilter === 'all' || (u.subscription_id || 'free') === userPlanFilter;
+    const matchesPlan = userPlanFilter === 'all' || planIdOf(u) === userPlanFilter;
     const matchesStatus = userStatusFilter === 'all' || u.status === userStatusFilter;
     
     let matchesDate = true;
@@ -441,181 +424,6 @@ export default function AdminPanel({
     if (roleSlug === 'admin' || roleSlug === 'superadmin') return 'bg-purple-100 text-purple-700';
     if (roleSlug === 'educator') return 'bg-sky-100 text-sky-700';
     return 'bg-slate-100 text-slate-600';
-  };
-
-  // Add Plan features helper
-  const handleAddPlanFeature = () => {
-    if (newPlanFeature.trim()) {
-      setNewPlanFeatures([...newPlanFeatures, newPlanFeature.trim()]);
-      setNewPlanFeature("");
-    }
-  };
-
-  const handleRemovePlanFeature = (idx: number) => {
-    setNewPlanFeatures(newPlanFeatures.filter((_, i) => i !== idx));
-  };
-
-  // The server validates every plan change; show its messages instead of assuming success.
-  const planErrorMessage = async (res: Response, fallback: string) => {
-    try {
-      const data = await res.json();
-      if (Array.isArray(data.errors) && data.errors.length) return data.errors.join("\n");
-      return data.error || fallback;
-    } catch {
-      return fallback;
-    }
-  };
-  const featuresOf = (p: any): string[] => {
-    try {
-      const list = p.features_json ? JSON.parse(p.features_json) : [];
-      return Array.isArray(list) && list.length ? list : ["Standard features"];
-    } catch {
-      return ["Standard features"];
-    }
-  };
-
-  // Create Subscription Plan
-  const handleCreatePlan = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newPlanName) {
-      alert("Plan name is required!");
-      return;
-    }
-
-    try {
-      const res = await fetch('/api/admin/plans', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
-        body: JSON.stringify({
-          plan_name: newPlanName,
-          plan_slug: newPlanName.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''),
-          plan_tier: newPlanPrice === 0 ? 'free' : 'pro',
-          price_monthly: newPlanPrice,
-          description: newPlanDesc,
-          max_pages_per_file: newPlanLimit,
-          cost_multiplier: newPlanMultiplier,
-          weekly_credits: newWeeklyCredits,
-          features: newPlanFeatures,
-          allows_custom_presets: true,
-          allows_watermark_removal: newPlanPrice > 0,
-          allows_priority_processing: newPlanPrice > 0
-        })
-      });
-
-      if (res.ok) {
-        const p = await res.json();
-        setSubscriptionPlans(prev => [...prev, {
-          id: p.plan_slug,
-          dbId: p.plan_id,
-          name: p.plan_name,
-          pricePerMonth: p.price_monthly,
-          description: p.description || "",
-          features: featuresOf(p),
-          maxPagesLimit: p.max_pages_per_file,
-          costMultiplier: p.cost_multiplier,
-          weeklyCredits: p.weekly_credits,
-          isActive: p.is_active
-        }]);
-        triggerToast(`Subscription Plan "${newPlanName}" created!`);
-
-        setNewPlanName("");
-        setNewPlanPrice(0);
-        setNewPlanDesc("");
-        setNewPlanLimit(100);
-        setNewPlanMultiplier(0.8);
-        setNewWeeklyCredits(0);
-        setNewPlanFeatures([]);
-        setShowAddPlan(false);
-      } else {
-        alert(await planErrorMessage(res, "Failed to create plan"));
-      }
-    } catch (err) {
-      alert("Network error creating plan");
-    }
-  };
-
-  // Delete Plan
-  const handleDeletePlan = async (id: string) => {
-    if (id === "free") {
-      alert("The default Free plan cannot be deleted.");
-      return;
-    }
-    const plan = subscriptionPlans.find(p => p.id === id);
-    if (!window.confirm(`Delete the plan "${plan?.name || id}"? This can't be undone.`)) return;
-    try {
-      // The backend deletes by slug, which is what SubscriptionPlan.id holds.
-      const res = await fetch(`/api/admin/plans/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${authToken}` } });
-      if (!res.ok) {
-        alert(await planErrorMessage(res, "Failed to delete plan"));
-        return;
-      }
-    } catch (e) {
-      alert("Network error deleting plan");
-      return;
-    }
-
-    if (id === currentPlanId) setCurrentPlanId("free");
-    setSubscriptionPlans(prev => prev.filter(p => p.id !== id));
-    triggerToast(`Plan "${plan?.name || "Tier"}" deleted successfully.`);
-  };
-
-  // Start Edit Plan
-  const handleStartEditPlan = (plan: SubscriptionPlan) => {
-    setEditingPlanId(plan.id);
-    setEditingPlanName(plan.name);
-    setEditingPlanPrice(plan.pricePerMonth);
-    setEditingPlanDesc(plan.description);
-    setEditingPlanLimit(plan.maxPagesLimit);
-    setEditingPlanMultiplier(plan.costMultiplier);
-    setEditingWeeklyCredits(plan.weeklyCredits || 0);
-  };
-
-  // Save Edit Plan
-  const handleSaveEditPlan = async () => {
-    if (!editingPlanName.trim()) return;
-    
-    let saved: any;
-    try {
-      const res = await fetch(`/api/admin/plans/${encodeURIComponent(editingPlanId || '')}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
-        body: JSON.stringify({
-          plan_name: editingPlanName,
-          price_monthly: Number(editingPlanPrice),
-          description: editingPlanDesc,
-          max_pages_per_file: Number(editingPlanLimit),
-          cost_multiplier: Number(editingPlanMultiplier),
-          weekly_credits: Number(editingWeeklyCredits),
-        }),
-      });
-      if (!res.ok) {
-        // Keep the editor open so the admin can correct the value.
-        alert(await planErrorMessage(res, "Failed to save plan"));
-        return;
-      }
-      saved = await res.json();
-    } catch (e) {
-      alert("Network error saving plan");
-      return;
-    }
-
-    // Show what the server stored (it may round values), not what was typed.
-    setSubscriptionPlans(prev => prev.map(p => {
-      if (p.id === editingPlanId) {
-        return {
-          ...p,
-          name: saved.plan_name,
-          pricePerMonth: saved.price_monthly,
-          description: saved.description || "",
-          maxPagesLimit: saved.max_pages_per_file,
-          costMultiplier: saved.cost_multiplier,
-          weeklyCredits: saved.weekly_credits
-        };
-      }
-      return p;
-    }));
-    triggerToast(`Saved plan details for "${saved.plan_name}".`);
-    setEditingPlanId(null);
   };
 
   // Create Coupon
@@ -783,342 +591,7 @@ export default function AdminPanel({
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
 
         {/* SECTION A: MANAGE SUBSCRIPTION PLANS */}
-        <div className="bg-white rounded-2xl border border-slate-100 p-5 shadow-xs flex flex-col gap-4">
-          <div className="flex justify-between items-center pb-3 border-b border-slate-50">
-            <div>
-              <h3 className="text-xs font-black uppercase text-slate-800 tracking-wider flex items-center gap-1.5">
-                <Crown size={14} className="text-slate-500" />
-                Imposition Subscription Tiers
-              </h3>
-              <p className="text-[10px] text-slate-400">Set monthly pricing, processing ceilings & discount multipliers.</p>
-            </div>
-            
-            <button
-              onClick={() => setShowAddPlan(!showAddPlan)}
-              className="p-1.5 font-bold hover:bg-slate-100 text-indigo-600 hover:text-indigo-800 text-xs rounded-lg flex items-center gap-1 transition-colors cursor-pointer border border-slate-200"
-            >
-              <Plus size={14} />
-              Add Tier
-            </button>
-          </div>
-
-          {/* ADD PLAN FORM OVERLAY */}
-          {showAddPlan && (
-            <form onSubmit={handleCreatePlan} className="bg-indigo-50/40 p-4 border border-indigo-100 rounded-xl flex flex-col gap-3 animate-fade-in">
-              <div className="flex justify-between items-center pb-1 border-b border-indigo-100/40">
-                <span className="text-[10px] font-bold text-indigo-900 uppercase tracking-widest">New Subscription Tier Details</span>
-                <button type="button" onClick={() => setShowAddPlan(false)} className="text-slate-400 hover:text-slate-700">
-                  <X size={14} />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label className="text-[9px] font-bold text-slate-500 uppercase">Tier Name</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Scholar Ultra"
-                    value={newPlanName}
-                    onChange={e => setNewPlanName(e.target.value)}
-                    className="text-xs rounded-lg border border-slate-200 p-2 bg-white focus:ring-1 focus:ring-indigo-500"
-                  />
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-[9px] font-bold text-slate-500 uppercase">Price per Month (₹)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    placeholder="e.g. 299"
-                    value={newPlanPrice}
-                    onChange={e => setNewPlanPrice(Number(e.target.value))}
-                    className="text-xs rounded-lg border border-slate-200 p-2 bg-white focus:ring-1 focus:ring-indigo-500"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-slate-500 uppercase">Weekly Credits</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="50"
-                  placeholder="e.g. 500"
-                  value={newWeeklyCredits}
-                  onChange={e => setNewWeeklyCredits(Number(e.target.value))}
-                  className="text-xs rounded-lg border border-slate-200 p-2 bg-white focus:ring-1 focus:ring-indigo-500"
-                />
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-slate-500 uppercase">Short Pitch</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Best for competitive students doing dense formula mock exams."
-                  value={newPlanDesc}
-                  onChange={e => setNewPlanDesc(e.target.value)}
-                  className="text-xs rounded-lg border border-slate-200 p-2 bg-white focus:ring-1 focus:ring-indigo-500"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label className="text-[9px] font-bold text-slate-500 uppercase flex justify-between">
-                    <span>Process Limit</span>
-                    <span className="font-bold text-indigo-700">{newPlanLimit} pages</span>
-                  </label>
-                  <input
-                    type="number"
-                    min="10"
-                    max="1000"
-                    step="10"
-                    value={newPlanLimit}
-                    onChange={e => setNewPlanLimit(Number(e.target.value))}
-                    className="text-xs rounded border border-slate-200 p-1.5 bg-white focus:ring-1 focus:ring-indigo-500 w-24 font-mono font-bold text-indigo-700"
-                  />
-                </div>
-
-                <div className="flex flex-col gap-1">
-                  <label className="text-[9px] font-bold text-slate-500 uppercase flex justify-between">
-                    <span>Cost Multiplier</span>
-                    <span className="font-bold text-indigo-700">{newPlanMultiplier}x</span>
-                  </label>
-                  <input
-                    type="number"
-                    min="0.10"
-                    max="1.50"
-                    step="0.05"
-                    value={newPlanMultiplier}
-                    onChange={e => setNewPlanMultiplier(Number(e.target.value))}
-                    className="text-xs rounded border border-slate-200 p-1.5 bg-white focus:ring-1 focus:ring-indigo-500 w-24 font-mono font-bold text-indigo-700"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-slate-500 uppercase">Features</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="e.g. 24/7 priority downloads"
-                    value={newPlanFeature}
-                    onChange={e => setNewPlanFeature(e.target.value)}
-                    className="text-xs rounded-lg border border-slate-200 p-2 bg-white focus:ring-1 focus:ring-indigo-500 flex-1"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleAddPlanFeature}
-                    className="bg-indigo-600 text-white text-xs font-bold p-2 px-3.5 rounded-lg hover:bg-indigo-700 cursor-pointer"
-                  >
-                    Add
-                  </button>
-                </div>
-
-                {newPlanFeatures.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-2">
-                    {newPlanFeatures.map((feat, i) => (
-                      <span key={i} className="text-[10px] bg-slate-100 text-slate-700 font-medium px-2 py-0.5 rounded-full flex items-center gap-1">
-                        {feat}
-                        <button type="button" onClick={() => handleRemovePlanFeature(i)} className="text-slate-400 hover:text-slate-600 text-[11px] font-bold">×</button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                className="w-full bg-slate-900 border border-slate-900 text-white text-xs font-bold font-mono uppercase tracking-wider py-2.5 rounded-lg hover:bg-slate-800 cursor-pointer"
-              >
-                Assemble & Publish subscription Tier
-              </button>
-            </form>
-          )}
-
-          {/* LIST SUBSCRIPTION PLANS */}
-          <div className="flex flex-col gap-3">
-            {subscriptionPlans.map(plan => {
-              const isUserActive = plan.id === currentPlanId;
-              const isEditing = plan.id === editingPlanId;
-
-              return (
-                <div
-                  key={plan.id}
-                  className={`border rounded-2xl p-4.5 transition-all text-xs flex flex-col gap-3 ${
-                    isUserActive ? "border-indigo-500 bg-linear-to-b bg-indigo-50/5/10" : "border-slate-100 bg-slate-50/30"
-                  }`}
-                >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          value={editingPlanName}
-                          onChange={e => setEditingPlanName(e.target.value)}
-                          className="font-bold border border-slate-250 p-1.5 text-xs bg-white focus:ring-1 focus:ring-indigo-500 rounded"
-                        />
-                      ) : (
-                        <h4 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
-                          {plan.name}
-                          {isUserActive && (
-                            <span className="text-[8px] bg-indigo-100 text-indigo-700 font-extrabold uppercase px-1.5 py-0.5 rounded-full font-mono">
-                              Simulating Active
-                            </span>
-                          )}
-                        </h4>
-                      )}
-
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          value={editingPlanDesc}
-                          onChange={e => setEditingPlanDesc(e.target.value)}
-                          className="text-[10px] border border-slate-250 p-1 mt-1 font-mono text-slate-600 bg-white focus:ring-1 focus:ring-indigo-500 rounded w-full"
-                        />
-                      ) : (
-                        <p className="text-[10px] text-slate-500 mt-1">{plan.description}</p>
-                      )}
-                    </div>
-
-                    <div className="text-right">
-                      {isEditing ? (
-                        <div className="flex items-center gap-1.5 justify-end">
-                          <span className="text-xs text-slate-500 font-bold">₹</span>
-                          <input
-                            type="number"
-                            value={editingPlanPrice}
-                            onChange={e => setEditingPlanPrice(Number(e.target.value))}
-                            className="font-mono text-xs font-black border border-slate-250 p-1.5 rounded w-16 bg-white"
-                          />
-                          <span className="text-[10px] text-slate-400">/mo</span>
-                        </div>
-                      ) : (
-                        <div className="font-black font-mono text-indigo-650 text-indigo-600">
-                          ₹{plan.pricePerMonth}
-                          <span className="text-[10px] text-slate-400 font-medium">/mo</span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {isEditing ? (
-                    <div className="flex flex-col gap-1 mt-2">
-                      <label className="text-[9px] font-bold text-slate-500 uppercase">Weekly Credits</label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="50"
-                        value={editingWeeklyCredits}
-                        onChange={e => setEditingWeeklyCredits(Number(e.target.value))}
-                        className="font-mono text-xs font-black border border-slate-250 p-1.5 rounded w-full bg-white"
-                      />
-                    </div>
-                  ) : (
-                    <div className="text-[10px] text-slate-500 mt-1 font-mono font-bold">
-                      {plan.weeklyCredits} credits /wk
-                    </div>
-                  )}
-
-                  {/* Limits and multipliers editable sliders in place */}
-                  <div className="bg-white/80 rounded-xl p-3 border border-slate-100/50 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-[10px] font-mono select-none">
-                    <div className="flex flex-col gap-1 w-full sm:w-auto">
-                      <span className="text-slate-450 uppercase text-[9px] font-bold">Processing Limit:</span>
-                      {isEditing ? (
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min="10"
-                            max="1000"
-                            step="10"
-                            value={editingPlanLimit}
-                            onChange={e => setEditingPlanLimit(Number(e.target.value))}
-                            className="font-bold font-mono text-indigo-700 border border-slate-250 p-1 rounded w-20 bg-white focus:ring-1 focus:ring-indigo-500"
-                          />
-                          <span className="font-bold font-mono text-slate-500 whitespace-nowrap">pages</span>
-                        </div>
-                      ) : (
-                        <span className="font-bold text-slate-800">
-                          {plan.maxPagesLimit === 0 ? 'Unlimited' : plan.maxPagesLimit} pages / run
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex flex-col gap-1 w-full sm:w-auto">
-                      <span className="text-slate-450 uppercase text-[9px] font-bold">Base Cost Multiplier:</span>
-                      {isEditing ? (
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min="0.10"
-                            max="1.50"
-                            step="0.05"
-                            value={editingPlanMultiplier}
-                            onChange={e => setEditingPlanMultiplier(Number(e.target.value))}
-                            className="font-bold font-mono text-indigo-700 border border-slate-250 p-1 rounded w-20 bg-white focus:ring-1 focus:ring-indigo-500"
-                          />
-                          <span className="font-bold font-mono text-slate-500 whitespace-nowrap">x</span>
-                        </div>
-                      ) : (
-                        <span className="font-bold text-slate-800">{plan.costMultiplier}x multiplier</span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Plan features lists */}
-                  {!isEditing && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {plan.features.map((feature, idx) => (
-                        <span key={idx} className="text-[10px] bg-slate-100 text-slate-600 font-medium px-2 py-0.5 rounded-sm flex items-center gap-1">
-                          <Check size={10} className="text-emerald-500 shrink-0" />
-                          {feature}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Actions buttons */}
-                  <div className="flex justify-end gap-1.5 border-t border-slate-100 pt-2.5">
-                    {isEditing ? (
-                      <>
-                        <button
-                          onClick={() => setEditingPlanId(null)}
-                          className="bg-slate-100 text-slate-600 hover:bg-slate-200 p-1.5 px-3 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          onClick={handleSaveEditPlan}
-                          className="bg-indigo-600 text-white hover:bg-indigo-700 p-1.5 px-3 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                        >
-                          <Save size={10} />
-                          Save Changes
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          onClick={() => handleStartEditPlan(plan)}
-                          className="hover:bg-slate-100 text-slate-500 hover:text-indigo-600 p-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <Edit3 size={11} />
-                          Edit Details
-                        </button>
-                        <button
-                          onClick={() => handleDeletePlan(plan.id)}
-                          disabled={plan.id === "free"}
-                          className="hover:bg-red-50 text-slate-400 hover:text-red-600 p-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 disabled:hover:bg-transparent"
-                        >
-                          <Trash2 size={11} />
-                          Remove
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        <PlanTiersSection users={users} />
 
         {/* SECTION B: MANAGE COUPON VOUCHERS */}
         <div className="bg-white rounded-2xl border border-slate-100 p-5 shadow-xs flex flex-col gap-4">
@@ -1762,8 +1235,7 @@ export default function AdminPanel({
             <span className="text-[9px] font-bold uppercase text-slate-500">Plan</span>
             <select value={userPlanFilter} onChange={e => setUserPlanFilter(e.target.value)} className="text-xs border border-slate-200 rounded p-1.5 focus:ring-1 focus:ring-indigo-500 bg-white cursor-pointer">
               <option value="all">All Plans</option>
-              <option value="free">Free</option>
-              {subscriptionPlans.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              {subscriptionPlans.map(p => <option key={p.id} value={p.id}>{p.name}{p.isActive === false ? ' (inactive)' : ''}</option>)}
             </select>
           </div>
           <div className="flex flex-col gap-1">
@@ -1863,17 +1335,17 @@ export default function AdminPanel({
                       <span className="text-[10px] font-bold uppercase text-slate-400 tracking-wider">Change Plan</span>
                       <div className="flex items-center gap-1">
                         <select
-                          value={promoteSubscriptionId[u.user_id] || u.subscription_id || 'free'}
+                          value={promoteSubscriptionId[u.user_id] || planIdOf(u)}
                           onChange={e => setPromoteSubscriptionId(prev => ({ ...prev, [u.user_id]: e.target.value }))}
                           className="text-[10px] border border-slate-200 rounded-lg p-1 bg-white cursor-pointer focus:ring-1 focus:ring-indigo-500 max-w-[110px]"
                         >
                           <option value="" disabled>Select plan...</option>
                           {subscriptionPlans.map(p => (
-                            <option key={p.id} value={p.id}>{p.name}</option>
+                            <option key={p.id} value={p.id}>{p.name}{p.isActive === false ? ' (inactive)' : ''}</option>
                           ))}
                         </select>
                         <button
-                          onClick={() => handleUserSubscriptionChange(u.user_id, promoteSubscriptionId[u.user_id] || u.subscription_id || 'free')}
+                          onClick={() => handleUserSubscriptionChange(u.user_id, promoteSubscriptionId[u.user_id] || planIdOf(u))}
                           disabled={userActionLoading === u.user_id}
                           className="text-[10px] bg-indigo-100 hover:bg-indigo-200 text-indigo-700 font-bold p-1 rounded-lg cursor-pointer transition-colors disabled:opacity-50"
                           title="Apply plan change"
@@ -1979,7 +1451,7 @@ export default function AdminPanel({
                       <div className="flex justify-between items-center text-[10px] border-t border-indigo-100/40 pt-1.5 mt-0.5">
                         <span className="text-slate-500 font-bold uppercase">Current Plan</span>
                         <span className="font-mono text-indigo-700 font-bold">
-                          {subscriptionPlans.find(p => p.id === (u.subscription_id || 'free'))?.name || u.subscription_id || 'Free Student'}
+                          {resolvePlan(u.subscription_id)?.name ?? `Unknown plan "${u.subscription_id}" (treated as Free)`}
                         </span>
                       </div>
                     </div>

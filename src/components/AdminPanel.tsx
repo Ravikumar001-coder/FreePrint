@@ -455,6 +455,25 @@ export default function AdminPanel({
     setNewPlanFeatures(newPlanFeatures.filter((_, i) => i !== idx));
   };
 
+  // The server validates every plan change; show its messages instead of assuming success.
+  const planErrorMessage = async (res: Response, fallback: string) => {
+    try {
+      const data = await res.json();
+      if (Array.isArray(data.errors) && data.errors.length) return data.errors.join("\n");
+      return data.error || fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const featuresOf = (p: any): string[] => {
+    try {
+      const list = p.features_json ? JSON.parse(p.features_json) : [];
+      return Array.isArray(list) && list.length ? list : ["Standard features"];
+    } catch {
+      return ["Standard features"];
+    }
+  };
+
   // Create Subscription Plan
   const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -469,7 +488,7 @@ export default function AdminPanel({
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
         body: JSON.stringify({
           plan_name: newPlanName,
-          plan_slug: newPlanName.toLowerCase().replace(/\s+/g, '-'),
+          plan_slug: newPlanName.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''),
           plan_tier: newPlanPrice === 0 ? 'free' : 'pro',
           price_monthly: newPlanPrice,
           description: newPlanDesc,
@@ -487,13 +506,15 @@ export default function AdminPanel({
         const p = await res.json();
         setSubscriptionPlans(prev => [...prev, {
           id: p.plan_slug,
+          dbId: p.plan_id,
           name: p.plan_name,
           pricePerMonth: p.price_monthly,
           description: p.description || "",
-          features: ["Automated placement sizing", "Basic PDF optimizations"],
+          features: featuresOf(p),
           maxPagesLimit: p.max_pages_per_file,
-          costMultiplier: p.cost_multiplier || Number(newPlanMultiplier),
-          weeklyCredits: p.weekly_credits
+          costMultiplier: p.cost_multiplier,
+          weeklyCredits: p.weekly_credits,
+          isActive: p.is_active
         }]);
         triggerToast(`Subscription Plan "${newPlanName}" created!`);
 
@@ -506,8 +527,7 @@ export default function AdminPanel({
         setNewPlanFeatures([]);
         setShowAddPlan(false);
       } else {
-        const data = await res.json();
-        alert(data.error || "Failed to create plan");
+        alert(await planErrorMessage(res, "Failed to create plan"));
       }
     } catch (err) {
       alert("Network error creating plan");
@@ -521,14 +541,19 @@ export default function AdminPanel({
       return;
     }
     const plan = subscriptionPlans.find(p => p.id === id);
-    // Find the real plan_id from the backend, wait we mapped plan_slug to id in App.tsx!
-    // For simplicity, we assume we can delete by slug if we change the backend to support it, or we just rely on local state update for demo if we don't have the real UUID. 
-    // Wait, the backend delete expects UUID! Since we don't have it in frontend `SubscriptionPlan.id`, we might fail.
-    // For this prototype, just updating local state to simulate deletion if API fails.
+    if (!window.confirm(`Delete the plan "${plan?.name || id}"? This can't be undone.`)) return;
     try {
-      await fetch(`/api/admin/plans/${id}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${authToken}` } });
-    } catch (e) {}
-    
+      // The backend deletes by slug, which is what SubscriptionPlan.id holds.
+      const res = await fetch(`/api/admin/plans/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${authToken}` } });
+      if (!res.ok) {
+        alert(await planErrorMessage(res, "Failed to delete plan"));
+        return;
+      }
+    } catch (e) {
+      alert("Network error deleting plan");
+      return;
+    }
+
     if (id === currentPlanId) setCurrentPlanId("free");
     setSubscriptionPlans(prev => prev.filter(p => p.id !== id));
     triggerToast(`Plan "${plan?.name || "Tier"}" deleted successfully.`);
@@ -549,36 +574,47 @@ export default function AdminPanel({
   const handleSaveEditPlan = async () => {
     if (!editingPlanName.trim()) return;
     
+    let saved: any;
     try {
-      await fetch(`/api/admin/plans/${editingPlanId}`, {
+      const res = await fetch(`/api/admin/plans/${encodeURIComponent(editingPlanId || '')}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
         body: JSON.stringify({
           plan_name: editingPlanName,
-          price_monthly: editingPlanPrice,
+          price_monthly: Number(editingPlanPrice),
           description: editingPlanDesc,
-          max_pages_per_file: editingPlanLimit,
-          cost_multiplier: editingPlanMultiplier,
-          weekly_credits: editingWeeklyCredits,
+          max_pages_per_file: Number(editingPlanLimit),
+          cost_multiplier: Number(editingPlanMultiplier),
+          weekly_credits: Number(editingWeeklyCredits),
         }),
       });
-    } catch (e) {}
+      if (!res.ok) {
+        // Keep the editor open so the admin can correct the value.
+        alert(await planErrorMessage(res, "Failed to save plan"));
+        return;
+      }
+      saved = await res.json();
+    } catch (e) {
+      alert("Network error saving plan");
+      return;
+    }
 
+    // Show what the server stored (it may round values), not what was typed.
     setSubscriptionPlans(prev => prev.map(p => {
       if (p.id === editingPlanId) {
         return {
           ...p,
-          name: editingPlanName,
-          pricePerMonth: editingPlanPrice,
-          description: editingPlanDesc,
-          maxPagesLimit: editingPlanLimit,
-          costMultiplier: Number(editingPlanMultiplier),
-          weeklyCredits: editingWeeklyCredits
+          name: saved.plan_name,
+          pricePerMonth: saved.price_monthly,
+          description: saved.description || "",
+          maxPagesLimit: saved.max_pages_per_file,
+          costMultiplier: saved.cost_multiplier,
+          weeklyCredits: saved.weekly_credits
         };
       }
       return p;
     }));
-    triggerToast(`Saved plan details for "${editingPlanName}".`);
+    triggerToast(`Saved plan details for "${saved.plan_name}".`);
     setEditingPlanId(null);
   };
 

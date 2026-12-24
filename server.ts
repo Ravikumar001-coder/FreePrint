@@ -190,7 +190,25 @@ const passwordResetTokens = new Map<string, { email: string; expires: number }>(
 const VERIFY_CODE_TTL_MIN = 15;
 const VERIFY_MAX_ATTEMPTS = 5;
 const VERIFY_RESEND_COOLDOWN_MS = 60_000;
-// devCode is kept only on dev servers without SMTP (emailIsSimulated), where it is shown to the tester anyway.
+// Per-account limits that survive issuing a new code (so new codes don't reset the guess budget).
+const VERIFY_WINDOW_MS = 60 * 60_000;
+const VERIFY_MAX_FAILS_PER_WINDOW = 10;
+const VERIFY_MAX_CODES_PER_WINDOW = 5;
+const verifyLimits = new Map<string, { windowStart: number; fails: number; codesSent: number }>();
+function verifyLimitsFor(key: string) {
+  const now = Date.now();
+  let l = verifyLimits.get(key);
+  if (!l || now - l.windowStart > VERIFY_WINDOW_MS) {
+    l = { windowStart: now, fails: 0, codesSent: 0 };
+    verifyLimits.set(key, l);
+  }
+  return l;
+}
+const minutesUntilWindowEnds = (l: { windowStart: number }) => Math.max(1, Math.ceil((l.windowStart + VERIFY_WINDOW_MS - Date.now()) / 60_000));
+class TooManyCodesError extends Error {
+  constructor(public minutes: number) { super(`Too many codes requested. Try again in ${minutes} minute(s).`); }
+}
+// devCode is kept only on dev servers without SMTP (emailIsSimulated()), where it is shown to the tester anyway.
 const verificationCodes = new Map<string, { hash: string; expires: number; attempts: number; sentAt: number; devCode?: string }>();
 const hashCode = (code: string) => crypto.createHash('sha256').update(code).digest();
 
@@ -202,13 +220,17 @@ async function issueVerificationCode(email: string): Promise<{ devCode?: string 
   const key = normalizeEmail(email);
   const now = Date.now();
   const existing = verificationCodes.get(key);
+  // The cooldown also covers a code that used up its guesses (it is kept, locked, not deleted).
   if (existing && existing.expires > now && now - existing.sentAt < VERIFY_RESEND_COOLDOWN_MS) {
-    return existing.devCode ? { devCode: existing.devCode } : {}; // the code already sent is still valid
+    return existing.devCode && existing.attempts < VERIFY_MAX_ATTEMPTS ? { devCode: existing.devCode } : {};
   }
+  const limits = verifyLimitsFor(key);
+  if (limits.codesSent >= VERIFY_MAX_CODES_PER_WINDOW) throw new TooManyCodesError(minutesUntilWindowEnds(limits));
+  limits.codesSent += 1;
   const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
   verificationCodes.set(key, {
     hash: hashCode(code).toString('hex'), expires: now + VERIFY_CODE_TTL_MIN * 60_000, attempts: 0, sentAt: now,
-    ...(emailIsSimulated && { devCode: code }),
+    ...(emailIsSimulated() && { devCode: code }),
   });
   try {
     await sendVerificationCode(email, code, VERIFY_CODE_TTL_MIN);
@@ -216,7 +238,21 @@ async function issueVerificationCode(email: string): Promise<{ devCode?: string 
     verificationCodes.delete(key);
     throw err;
   }
-  return emailIsSimulated ? { devCode: code } : {};
+  return emailIsSimulated() ? { devCode: code } : {};
+}
+
+/** Trusted origin for links in emails. Never derived from request headers (Host header poisoning). */
+function appOrigin(req: any): string | null {
+  const configured = process.env.APP_URL;
+  if (configured && configured !== 'MY_APP_URL') {
+    try {
+      return new URL(configured).origin;
+    } catch {
+      console.error('[CONFIG] APP_URL is not a valid URL:', configured);
+    }
+  }
+  // Development convenience only.
+  return process.env.NODE_ENV !== 'production' ? `${req.protocol}://${req.get('host')}` : null;
 }
 
 /** Reserved test domains (RFC 2606/6761) skip the DNS check on dev servers so e2e tests work offline. */
@@ -362,7 +398,7 @@ app.post('/api/auth/register', async (req, res) => {
     const existingUser = (await findUserIdsByEmailInsensitive(email)).length > 0;
     if (existingUser) return res.status(400).json({ error: "This email is already registered. Try logging in, or reset your password." });
 
-    if (!canSendEmail) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
+    if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
     if (!isReservedTestDomain(email) && !(await emailDomainAcceptsMail(email))) {
       return res.status(400).json({ error: `"${email.split('@')[1]}" can't receive email. Check the address for typos (for example gmail.com).` });
     }
@@ -443,7 +479,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     if (!user.email_verified) {
       clearLoginAttempts(email);
-      if (!canSendEmail) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
+      if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
       try {
         const { devCode } = await issueVerificationCode(user.email);
         return res.status(403).json({
@@ -453,6 +489,7 @@ app.post('/api/auth/login', async (req, res) => {
           ...(devCode && { dev_code: devCode }),
         });
       } catch (mailErr) {
+        if (mailErr instanceof TooManyCodesError) return res.status(429).json({ error: mailErr.message });
         console.error("[EMAIL] Failed to send verification code:", mailErr);
         return res.status(503).json({ error: "We couldn't send your verification code. Please try again in a moment." });
       }
@@ -607,6 +644,11 @@ app.post('/api/auth/verify-email', async (req, res) => {
     const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
     if (!email || !/^\d{6}$/.test(code)) return res.status(400).json({ error: "Enter the 6-digit code from your email." });
 
+    const limits = verifyLimitsFor(email);
+    if (limits.fails >= VERIFY_MAX_FAILS_PER_WINDOW) {
+      return res.status(429).json({ error: `Too many incorrect codes. Try again in ${minutesUntilWindowEnds(limits)} minute(s).` });
+    }
+
     const user = await findUserByEmail(req.body.email, { role: true });
     const entry = verificationCodes.get(email);
     if (!user || !entry || entry.expires < Date.now()) {
@@ -618,17 +660,18 @@ app.post('/api/auth/verify-email', async (req, res) => {
       return res.status(400).json({ error: "This email is already verified. Please log in." });
     }
     if (entry.attempts >= VERIFY_MAX_ATTEMPTS) {
-      verificationCodes.delete(email);
-      return res.status(429).json({ error: "Too many incorrect attempts. Request a new code." });
+      // Kept (locked) rather than deleted, so the resend cooldown still applies.
+      return res.status(429).json({ error: "Too many incorrect attempts for this code. Request a new code." });
     }
     if (!crypto.timingSafeEqual(hashCode(code), Buffer.from(entry.hash, 'hex'))) {
       entry.attempts += 1;
-      const left = VERIFY_MAX_ATTEMPTS - entry.attempts;
-      if (left <= 0) verificationCodes.delete(email);
+      limits.fails += 1;
+      const left = Math.min(VERIFY_MAX_ATTEMPTS - entry.attempts, VERIFY_MAX_FAILS_PER_WINDOW - limits.fails);
       return res.status(400).json({ error: left > 0 ? `Incorrect code. ${left} attempt(s) left.` : "Too many incorrect attempts. Request a new code." });
     }
 
     verificationCodes.delete(email);
+    verifyLimits.delete(email);
     if (user.status === 'suspended' || user.status === 'banned') {
       return res.status(403).json({ error: "Account suspended. Please contact support." });
     }
@@ -653,14 +696,15 @@ app.post('/api/auth/resend-verification', async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "Email is required" });
-    if (!canSendEmail) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
+    if (!canSendEmail()) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
     const user = await findUserByEmail(req.body.email);
     let devCode: string | undefined;
     if (user && !user.email_verified) {
       try {
         ({ devCode } = await issueVerificationCode(user.email));
       } catch (mailErr) {
-        console.error("[EMAIL] Failed to resend verification code:", mailErr);
+        // Same response either way, so the endpoint doesn't reveal accounts or limits.
+        if (!(mailErr instanceof TooManyCodesError)) console.error("[EMAIL] Failed to resend verification code:", mailErr);
       }
     }
     res.json({ message: "If that account still needs verification, a new code is on its way.", ...(devCode && { dev_code: devCode }) });
@@ -801,7 +845,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "Email is required" });
-    if (!canSendEmail) return res.status(503).json({ error: "Password reset by email is unavailable because this server can't send email." });
+    if (!canSendEmail()) return res.status(503).json({ error: "Password reset by email is unavailable because this server can't send email." });
 
     const user = await findUserByEmail(req.body.email);
 
@@ -815,7 +859,14 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     passwordResetTokens.set(token, { email: user.email, expires });
 
     // Reset tokens are never written to production logs: anyone with log access could take over accounts.
-    const resetLink = `${req.protocol}://${req.get('host')}/?reset_token=${token}`;
+    // The link's origin comes from APP_URL, never from the request's Host header (reset poisoning).
+    const origin = appOrigin(req);
+    if (!origin) {
+      passwordResetTokens.delete(token);
+      console.error('[CONFIG] APP_URL is not set: password reset emails are disabled in production.');
+      return res.status(503).json({ error: "Password reset is temporarily unavailable. Please contact support." });
+    }
+    const resetLink = `${origin}/?reset_token=${token}`;
     try {
       await sendPasswordResetLink(user.email, resetLink, 60);
     } catch (mailErr) {
@@ -825,7 +876,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     res.json({
       message: "If that email is registered, a reset link has been sent.",
       // In dev mode, expose token for testing
-      ...(emailIsSimulated && { dev_reset_token: token })
+      ...(emailIsSimulated() && { dev_reset_token: token })
     });
   } catch (error) {
     console.error(error);
@@ -2005,43 +2056,192 @@ app.post('/api/subscriptions/select', authenticateToken, async (req: any, res: a
   }
 });
 
+// ── Admin plan management with validation ──────────────────────────────────
+// Plans used to be written straight from req.body: any field, any value. Every change is now
+// checked field by field and against business rules on the resulting plan, then audited.
+
+const PLAN_TIERS = ['free', 'pro', 'enterprise'];
+const MAX_MONEY = 1_000_000;
+
+type PlanFieldRule = (v: any) => { value?: any; error?: string };
+const str = (min: number, max: number, label: string): PlanFieldRule => v => {
+  if (typeof v !== 'string') return { error: `${label} must be text.` };
+  const t = v.trim();
+  if (t.length < min || t.length > max) return { error: `${label} must be ${min}-${max} characters.` };
+  return { value: t };
+};
+const num = (min: number, max: number, label: string, decimals = 2): PlanFieldRule => v => {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  if (typeof n !== 'number' || !Number.isFinite(n)) return { error: `${label} must be a number.` };
+  if (n < min || n > max) return { error: `${label} must be between ${min} and ${max}.` };
+  const f = 10 ** decimals;
+  return { value: Math.round(n * f) / f };
+};
+const int = (min: number, max: number, label: string): PlanFieldRule => v => {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  if (typeof n !== 'number' || !Number.isInteger(n)) return { error: `${label} must be a whole number.` };
+  if (n < min || n > max) return { error: `${label} must be between ${min} and ${max}.` };
+  return { value: n };
+};
+const bool = (label: string): PlanFieldRule => v => (typeof v === 'boolean' ? { value: v } : { error: `${label} must be true or false.` });
+
+const PLAN_FIELD_RULES: Record<string, PlanFieldRule> = {
+  plan_name: str(2, 60, 'Plan name'),
+  description: v => (v === null || v === '' ? { value: null } : str(1, 500, 'Description')(v)),
+  plan_tier: v => (PLAN_TIERS.includes(v) ? { value: v } : { error: `Tier must be one of: ${PLAN_TIERS.join(', ')}.` }),
+  price_monthly: num(0, MAX_MONEY, 'Monthly price'),
+  price_annual: num(0, MAX_MONEY * 12, 'Annual price'),
+  currency_code: v => (typeof v === 'string' && /^[A-Z]{3}$/.test(v) ? { value: v } : { error: 'Currency must be a 3-letter code like INR.' }),
+  max_uploads_per_month: int(0, 1_000_000, 'Uploads per month'),
+  max_file_size_mb: int(1, 2048, 'Max file size (MB)'),
+  max_pages_per_file: int(0, 100_000, 'Max pages per file'),
+  storage_limit_gb: num(0, 10_000, 'Storage limit (GB)'),
+  max_generated_pdfs_stored: int(0, 1_000_000, 'Stored PDFs'),
+  max_batch_size: int(1, 1000, 'Batch size'),
+  allows_watermark_removal: bool('Watermark removal'),
+  allows_custom_presets: bool('Custom presets'),
+  allows_api_access: bool('API access'),
+  allows_priority_processing: bool('Priority processing'),
+  allows_batch_processing: bool('Batch processing'),
+  allows_advanced_compression: bool('Advanced compression'),
+  allows_analytics_export: bool('Analytics export'),
+  support_level: str(2, 30, 'Support level'),
+  is_active: bool('Active'),
+  sort_order: int(-1000, 1000, 'Sort order'),
+  cost_multiplier: num(0.1, 1, 'Cost multiplier'),
+  weekly_credits: int(0, 1_000_000, 'Weekly credits'),
+  credit_rollover_limit: int(0, 1_000_000, 'Credit rollover limit'),
+};
+
+/** Validate a create/update body. Returns clean prisma data or a list of problems. */
+function validatePlanInput(body: any, existing: any | null): { data?: any; errors?: string[] } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { errors: ['Invalid request body.'] };
+  const errors: string[] = [];
+  const data: any = {};
+
+  for (const [key, raw] of Object.entries(body)) {
+    if (key === 'plan_slug') {
+      if (existing) {
+        if (raw !== existing.plan_slug) errors.push("A plan's slug can't be changed: users' subscriptions refer to it.");
+        continue;
+      }
+      if (typeof raw !== 'string' || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(raw) || raw.length < 2 || raw.length > 40) {
+        errors.push('Slug must be 2-40 lower-case letters, numbers and hyphens (e.g. "pro-plus").');
+      } else data.plan_slug = raw;
+      continue;
+    }
+    if (key === 'features' || key === 'features_json') {
+      let list: any = raw;
+      if (key === 'features_json' && typeof raw === 'string') {
+        try { list = JSON.parse(raw); } catch { list = null; }
+      }
+      if (!Array.isArray(list) || list.length > 20 || list.some(f => typeof f !== 'string' || !f.trim() || f.length > 100)) {
+        errors.push('Features must be a list of up to 20 short texts (100 characters each).');
+      } else data.features_json = JSON.stringify(list.map((f: string) => f.trim()));
+      continue;
+    }
+    const rule = PLAN_FIELD_RULES[key];
+    if (!rule) { errors.push(`Unknown or read-only field "${key}".`); continue; }
+    const { value, error } = rule(raw);
+    if (error) errors.push(error); else data[key] = value;
+  }
+
+  if (!existing) {
+    if (data.plan_name === undefined) errors.push('Plan name is required.');
+    if (data.plan_slug === undefined && !errors.some(e => e.startsWith('Slug'))) errors.push('Slug is required.');
+    if (data.plan_tier === undefined) errors.push('Tier is required.');
+  }
+  if (errors.length) return { errors };
+
+  // Business rules, checked on the plan as it would be after this change.
+  const merged = { price_monthly: 0, price_annual: 0, is_active: true, ...(existing || {}), ...data };
+  if (merged.plan_slug === 'free') {
+    if (merged.price_monthly !== 0) errors.push('The Free plan must stay free (price 0).');
+    if (merged.plan_tier !== 'free') errors.push("The Free plan's tier must stay \"free\".");
+    if (merged.is_active === false) errors.push("The Free plan can't be deactivated: it is every user's fallback plan.");
+  }
+  if (merged.plan_tier !== 'free' && merged.price_monthly <= 0) {
+    errors.push('A paid tier needs a monthly price above 0; otherwise any user could switch to it for free.');
+  }
+  if (merged.plan_tier === 'free' && merged.price_monthly > 0) {
+    errors.push('A plan with a price must use the "pro" or "enterprise" tier.');
+  }
+  if (merged.price_annual > 0 && merged.price_annual > merged.price_monthly * 12) {
+    errors.push('The annual price must not be more than 12 times the monthly price.');
+  }
+  return errors.length ? { errors } : { data };
+}
+
+/** Users whose subscription points at this plan (stored as slug, legacy "plan-<slug>", or uuid). */
+const countUsersOnPlan = (plan: { plan_slug: string; plan_id: string }) =>
+  prisma.user.count({ where: { is_deleted: false, subscription_id: { in: [plan.plan_slug, `plan-${plan.plan_slug}`, plan.plan_id] } } });
+
 app.post('/api/admin/plans', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
-    const plan = await prisma.subscriptionPlan.create({
-      data: req.body
-    });
+    const { data, errors } = validatePlanInput(req.body, null);
+    if (errors) return res.status(400).json({ error: errors.join(' '), errors });
+    if (await prisma.subscriptionPlan.findUnique({ where: { plan_slug: data.plan_slug } })) {
+      return res.status(409).json({ error: `A plan with the slug "${data.plan_slug}" already exists.` });
+    }
+    const plan = await prisma.subscriptionPlan.create({ data });
     await writeAuditLog({
       user_id: req.user.id, action_type: 'CREATE', action_category: 'PLAN', table_name: 'SubscriptionPlan',
       record_id: plan.plan_id, new_values: plan, severity: 'warning'
     });
     res.json(plan);
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error("Create plan failed:", err);
+    res.status(500).json({ error: "Couldn't create the plan." });
   }
 });
 
 app.patch('/api/admin/plans/:id', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
-    const plan = await prisma.subscriptionPlan.update({
-      where: { plan_slug: req.params.id },
-      data: req.body
+    const existing = await prisma.subscriptionPlan.findUnique({ where: { plan_slug: req.params.id } });
+    if (!existing) return res.status(404).json({ error: "Plan not found." });
+    const { data, errors } = validatePlanInput(req.body, existing);
+    if (errors) return res.status(400).json({ error: errors.join(' '), errors });
+    const plan = await prisma.subscriptionPlan.update({ where: { plan_slug: req.params.id }, data });
+    const changed = Object.keys(data).filter(k => (existing as any)[k] !== (plan as any)[k]);
+    await writeAuditLog({
+      user_id: req.user.id, action_type: 'UPDATE', action_category: 'PLAN', table_name: 'SubscriptionPlan',
+      record_id: plan.plan_id,
+      old_values: Object.fromEntries(changed.map(k => [k, (existing as any)[k]])),
+      new_values: Object.fromEntries(changed.map(k => [k, (plan as any)[k]])),
+      severity: 'warning',
+      notes: `Plan '${plan.plan_slug}' updated: ${changed.join(', ') || 'no changes'}`,
     });
     res.json(plan);
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error("Update plan failed:", err);
+    res.status(500).json({ error: "Couldn't update the plan." });
   }
 });
 
 app.delete('/api/admin/plans/:id', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
-    await prisma.subscriptionPlan.delete({ where: { plan_slug: req.params.id } });
+    const plan = await prisma.subscriptionPlan.findUnique({ where: { plan_slug: req.params.id } });
+    if (!plan) return res.status(404).json({ error: "Plan not found." });
+    if (plan.plan_slug === 'free') return res.status(400).json({ error: "The Free plan can't be deleted: it is every user's fallback plan." });
+    const users = await countUsersOnPlan(plan);
+    const subscriptions = await prisma.subscription.count({ where: { plan_id: plan.plan_id } });
+    if (users > 0 || subscriptions > 0) {
+      return res.status(409).json({
+        error: `${users || subscriptions} user(s) are on "${plan.plan_name}". Move them to another plan first, or deactivate the plan instead so nobody new can choose it.`,
+      });
+    }
+    await prisma.subscriptionPlan.delete({ where: { plan_slug: plan.plan_slug } });
+    await writeAuditLog({
+      user_id: req.user.id, action_type: 'DELETE', action_category: 'PLAN', table_name: 'SubscriptionPlan',
+      record_id: plan.plan_id, old_values: plan, severity: 'warning', notes: `Plan '${plan.plan_slug}' deleted`,
+    });
     res.json({ success: true });
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error("Delete plan failed:", err);
+    res.status(500).json({ error: "Couldn't delete the plan." });
   }
 });
 
-// Coupons logic
 app.get('/api/admin/coupons', authenticateToken, requireRole('admin'), async (req: any, res: any) => {
   try {
     const coupons = await prisma.coupon.findMany({ orderBy: { created_at: 'desc' }});
@@ -2509,9 +2709,9 @@ async function printStartupDashboard(port: number, mode: string) {
     googleId && googleId !== 'dummy_client_id' ? `•••${googleId.slice(-6)}` : 'VITE_GOOGLE_CLIENT_ID not set'
   );
   statusRow(
-    canSendEmail && !emailIsSimulated ? ok : warn,
+    canSendEmail() && !emailIsSimulated() ? ok : warn,
     'Email (SMTP)',
-    canSendEmail && !emailIsSimulated ? `${c.green}Configured${c.reset}` : canSendEmail ? `${c.yellow}Console only${c.reset}` : `${c.red ?? c.yellow}MISSING${c.reset}`,
+    canSendEmail() && !emailIsSimulated() ? `${c.green}Configured${c.reset}` : canSendEmail() ? `${c.yellow}Console only${c.reset}` : `${c.red ?? c.yellow}MISSING${c.reset}`,
     describeMailer()
   );
   statusRow(
@@ -2701,7 +2901,8 @@ async function setupVite() {
       }
     ];
     for (const p of plans) {
-      await prisma.subscriptionPlan.upsert({ where: { plan_slug: p.plan_slug }, update: p, create: p });
+      // Create missing plans only: overwriting on every boot silently undid admins' edits.
+      await prisma.subscriptionPlan.upsert({ where: { plan_slug: p.plan_slug }, update: {}, create: p });
     }
 
     // Seed Coupons (Exact PRD Implementation)
@@ -2712,7 +2913,8 @@ async function setupVite() {
       { code: 'TEACHERCARE', discount_type: 'fixed', discount_value: 20, usage_limit: 10, description: 'Lecture notes promotion. Deducts flat ₹20 rupees from totals.', is_active: true }
     ];
     for (const c of coupons) {
-      await prisma.coupon.upsert({ where: { code: c.code }, update: c, create: c });
+      // Create missing coupons only: overwriting re-enabled coupons an admin had deactivated.
+      await prisma.coupon.upsert({ where: { code: c.code }, update: {}, create: c });
     }
   } catch(e) { console.error("Seeding error:", e); }
   // -----------------------------

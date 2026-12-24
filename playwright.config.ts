@@ -38,6 +38,8 @@ export default defineConfig({
   /* Run your local dev server before starting the tests */
   webServer: {
     command: 'npm run dev',
+    // Dev-only: print emails to the console and let the API return verification codes.
+    env: { EMAIL_DEV_MODE: 'true' },
     url: 'http://127.0.0.1:3000',
     reuseExistingServer: !process.env.CI,
     timeout: 120 * 1000,

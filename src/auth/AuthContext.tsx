@@ -11,7 +11,15 @@ import { useToast } from "../components/ui/toast";
  * "Tier: REVISION ELITE" while the rest of the UI thought you were logged out).
  */
 
-export type AuthMode = "login" | "register" | "forgot-password" | "reset-password";
+export type AuthMode = "login" | "register" | "verify-email" | "forgot-password" | "reset-password";
+
+/** Result of a step that needs the emailed code (sign-up, or login to an unverified account). */
+export interface VerificationPending {
+  email: string;
+  message: string;
+  /** Only on development servers without SMTP: the code, so it can be filled in. */
+  devCode?: string;
+}
 
 export interface AuthUser {
   user_id: string;
@@ -57,8 +65,11 @@ interface AuthContextValue {
   tier: string | null;
   isAdmin: boolean;
 
+  /** Rejects with AuthError code "EMAIL_NOT_VERIFIED" (data: VerificationPending) when the email needs verifying. */
   login: (email: string, password: string) => Promise<void>;
-  register: (name: string, email: string, password: string) => Promise<void>;
+  register: (name: string, email: string, password: string) => Promise<VerificationPending>;
+  verifyEmail: (email: string, code: string) => Promise<void>;
+  resendVerification: (email: string) => Promise<{ message: string; devCode?: string }>;
   loginWithGoogle: (credential: string) => Promise<void>;
   requestPasswordReset: (email: string) => Promise<{ message: string; devResetToken?: string }>;
   resetPassword: (token: string, newPassword: string) => Promise<string>;
@@ -82,10 +93,15 @@ export const NETWORK_ERROR_MESSAGE = "Can't reach the server. Check your interne
 
 export class AuthError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  /** Machine-readable reason from the server, e.g. "EMAIL_NOT_VERIFIED". */
+  code?: string;
+  data?: any;
+  constructor(message: string, status?: number, code?: string, data?: any) {
     super(message);
     this.name = "AuthError";
     this.status = status;
+    this.code = code;
+    this.data = data;
   }
 }
 
@@ -111,7 +127,7 @@ function toAuthError(res: Response, data: any, fallback: string): AuthError {
   if (serverMsg && /^Invalid credentials/.test(serverMsg)) {
     return new AuthError(serverMsg.replace(/^Invalid credentials\.?/, "Incorrect email or password."), res.status);
   }
-  return new AuthError(serverMsg || fallback, res.status);
+  return new AuthError(serverMsg || fallback, res.status, typeof data?.code === "string" ? data.code : undefined, data);
 }
 
 async function postJson(url: string, body: unknown, fallback: string): Promise<any> {
@@ -160,7 +176,7 @@ function persistSession(session: Session | null) {
 }
 
 /** Server messages that mean "this token is no longer valid", as opposed to an ordinary 403. */
-const SESSION_REJECTION = /Invalid or Expired Token|Missing Token|User not found|Account suspended/i;
+const SESSION_REJECTION = /Invalid or Expired Token|Missing Token|User not found|Account suspended|verify your email/i;
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
@@ -271,15 +287,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const firstName = (user: AuthUser) => (user.full_name || user.username || "").split(" ")[0];
 
   const login = useCallback(async (email: string, password: string) => {
-    const data = await postJson("/api/auth/login", { email, password }, "Login failed. Please try again.");
-    const name = firstName(data.user);
-    completeAuth(data.token, data.user, name ? `Welcome back, ${name}!` : "Welcome back!");
+    try {
+      const data = await postJson("/api/auth/login", { email, password }, "Login failed. Please try again.");
+      const name = firstName(data.user);
+      completeAuth(data.token, data.user, name ? `Welcome back, ${name}!` : "Welcome back!");
+    } catch (err) {
+      if (err instanceof AuthError && err.code === "EMAIL_NOT_VERIFIED") {
+        const pending: VerificationPending = { email: err.data?.email || email, message: err.message, devCode: err.data?.dev_code };
+        throw new AuthError(err.message, err.status, err.code, pending);
+      }
+      throw err;
+    }
   }, [completeAuth]);
 
-  const register = useCallback(async (name: string, email: string, password: string) => {
+  // Sign-up never starts a session: the emailed code must be confirmed first.
+  const register = useCallback(async (name: string, email: string, password: string): Promise<VerificationPending> => {
     const data = await postJson("/api/auth/register", { name, email, password }, "Sign-up failed. Please try again.");
-    completeAuth(data.token, data.user, "Account created. Welcome to DuplexPro!");
+    return {
+      email: data.email || email,
+      message: data.message || `We sent a 6-digit code to ${email}.`,
+      devCode: data.dev_code,
+    };
+  }, []);
+
+  const verifyEmail = useCallback(async (email: string, code: string) => {
+    const data = await postJson("/api/auth/verify-email", { email, code }, "Couldn't verify the code. Please try again.");
+    const name = firstName(data.user);
+    completeAuth(data.token, data.user, name ? `Email verified. Welcome, ${name}!` : "Email verified. Welcome to DuplexPro!");
   }, [completeAuth]);
+
+  const resendVerification = useCallback(async (email: string) => {
+    const data = await postJson("/api/auth/resend-verification", { email }, "Couldn't resend the code. Please try again.");
+    return { message: data.message || "A new code is on its way.", devCode: data.dev_code as string | undefined };
+  }, []);
 
   const loginWithGoogle = useCallback(async (credential: string) => {
     const data = await postJson("/api/auth/google", { credential }, "Google sign-in failed. Please try again.");
@@ -395,6 +435,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isAdmin: isAuthenticated && (roleSlug === "admin" || roleSlug === "superadmin"),
     login,
     register,
+    verifyEmail,
+    resendVerification,
     loginWithGoogle,
     requestPasswordReset,
     resetPassword,
@@ -405,7 +447,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     authModal,
     openAuthModal,
     closeAuthModal,
-  }), [session, user, isAuthenticated, isLoading, roleSlug, login, register, loginWithGoogle, requestPasswordReset,
+  }), [session, user, isAuthenticated, isLoading, roleSlug, login, register, verifyEmail, resendVerification, loginWithGoogle, requestPasswordReset,
     resetPassword, logout, refreshUser, updateUser, authFetch, authModal, openAuthModal, closeAuthModal]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

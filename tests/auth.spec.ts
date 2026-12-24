@@ -1,4 +1,17 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, APIRequestContext } from '@playwright/test';
+
+/**
+ * Sign up and confirm the emailed code. Dev servers without SMTP return the code as
+ * `dev_code`. Resolves to the verify-email response, which carries { token, user }.
+ */
+async function registerAndVerify(request: APIRequestContext, options: { data: { name: string; email: string; password: string } }) {
+  const reg = await request.post('/api/auth/register', options);
+  if (reg.status() !== 200) return reg;
+  const { dev_code, email } = await reg.json();
+  if (!dev_code) throw new Error('No dev_code returned: run e2e tests against a dev server without SMTP configured.');
+  return request.post('/api/auth/verify-email', { data: { email, code: dev_code } });
+}
+
 
 test.describe('Authentication Flow', () => {
   test('User can register and login successfully', async ({ page }) => {
@@ -26,6 +39,8 @@ test.describe('Authentication Flow', () => {
     
     // 5. Submit the form
     await page.click('button:has-text("Sign Up")');
+    await expect(page.getByRole('dialog', { name: 'Verify Your Email' })).toBeVisible();
+    await page.click('button:has-text("Verify Email")');
 
     // 6. Verify success (modal closes, Logout button appears)
     // The "Welcome Back" or "Create Account" should disappear
@@ -78,7 +93,7 @@ test.describe('Auth modal UX & session', () => {
 
   test('wrong password shows a friendly inline error', async ({ page, request }) => {
     const email = newEmail();
-    await request.post('/api/auth/register', { data: { name: 'Wrong Pw', email, password } });
+    await registerAndVerify(request, { data: { name: 'Wrong Pw', email, password } });
     await page.goto('/');
     await page.getByRole('button', { name: 'Login', exact: true }).first().click();
     await page.fill('input[placeholder="Email Address"]', email);
@@ -89,7 +104,7 @@ test.describe('Auth modal UX & session', () => {
 
   test('session survives reload; logout clears tier and session', async ({ page, request }) => {
     const email = newEmail();
-    await request.post('/api/auth/register', { data: { name: 'Reload User', email, password } });
+    await registerAndVerify(request, { data: { name: 'Reload User', email, password } });
     await page.goto('/');
     await page.getByRole('button', { name: 'Login', exact: true }).first().click();
     await page.fill('input[placeholder="Email Address"]', email.toUpperCase()); // emails are case-insensitive
@@ -111,7 +126,7 @@ test.describe('Auth modal UX & session', () => {
 
   test('forgot password → reset → log in with new password', async ({ page, request }) => {
     const email = newEmail();
-    await request.post('/api/auth/register', { data: { name: 'Reset User', email, password } });
+    await registerAndVerify(request, { data: { name: 'Reset User', email, password } });
     await page.goto('/');
     await page.getByRole('button', { name: 'Login', exact: true }).first().click();
     await page.click('text=Forgot your password?');
@@ -130,7 +145,7 @@ test.describe('Auth modal UX & session', () => {
 
   test('protected download opens login and resumes after login', async ({ page, request }) => {
     const email = newEmail();
-    await request.post('/api/auth/register', { data: { name: 'Resume User', email, password } });
+    await registerAndVerify(request, { data: { name: 'Resume User', email, password } });
     // A fresh account may lack credits for the export; the server's alert is expected and dismissed.
     page.on('dialog', d => d.dismiss().catch(() => {}));
     await page.goto('/');
@@ -145,5 +160,65 @@ test.describe('Auth modal UX & session', () => {
     expect(req.headers()['authorization']).toMatch(/^Bearer /);
     await req.response();
     await expect(page.getByRole('dialog')).toHaveCount(0);
+  });
+});
+
+test.describe('Email verification', () => {
+  const password = 'Password123!';
+  const rnd = () => Math.random().toString(36).substring(2, 8);
+
+  test('sign-up requires the emailed code; a wrong code is rejected', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    await page.click('text=Sign up here');
+    await page.fill('input[placeholder="Full Name"]', 'Verify User');
+    await page.fill('input[placeholder="Email Address"]', `pw_verify_${rnd()}@example.com`);
+    await page.fill('input[placeholder="Password"]', password);
+    await page.click('button:has-text("Sign Up")');
+
+    const dialog = page.getByRole('dialog', { name: 'Verify Your Email' });
+    await expect(dialog).toBeVisible();
+    // Not logged in yet
+    expect(await page.evaluate(() => localStorage.getItem('imposer_token'))).toBeNull();
+
+    const codeInput = page.locator('input[placeholder="6-digit code"]');
+    const realCode = await codeInput.inputValue();
+    expect(realCode).toMatch(/^\d{6}$/);
+    const wrong = realCode === '000000' ? '111111' : '000000';
+    await codeInput.fill(wrong);
+    await page.click('button:has-text("Verify Email")');
+    await expect(dialog.getByRole('alert')).toContainText('Incorrect code');
+
+    await codeInput.fill(realCode);
+    await page.click('button:has-text("Verify Email")');
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+  });
+
+  test('logging in to an unverified account asks for the code', async ({ page, request }) => {
+    const email = `pw_unverified_${rnd()}@example.com`;
+    const reg = await request.post('/api/auth/register', { data: { name: 'Unverified', email, password } });
+    expect((await reg.json()).verification_required).toBe(true);
+
+    // No session is usable before verification
+    const login = await request.post('/api/auth/login', { data: { email, password } });
+    expect(login.status()).toBe(403);
+    expect((await login.json()).code).toBe('EMAIL_NOT_VERIFIED');
+
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Login', exact: true }).first().click();
+    await page.fill('input[placeholder="Email Address"]', email);
+    await page.fill('input[placeholder="Password"]', password);
+    await page.click('button[type="submit"]');
+    await expect(page.getByRole('dialog', { name: 'Verify Your Email' })).toBeVisible();
+    await page.click('button:has-text("Verify Email")');
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+  });
+
+  test('sign-up with a domain that cannot receive mail is rejected (needs DNS)', async ({ request }) => {
+    const resp = await request.post('/api/auth/register', {
+      data: { name: 'Bad Domain', email: `someone@no-such-domain-${rnd()}${rnd()}.com`, password },
+    });
+    expect(resp.status()).toBe(400);
+    expect((await resp.json()).error).toMatch(/can't receive email/);
   });
 });

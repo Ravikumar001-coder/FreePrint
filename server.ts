@@ -36,6 +36,7 @@ import crypto from "crypto";
 import { PrismaClient } from "@prisma/client";
 import multer from "multer";
 import CloudConvert from "cloudconvert";
+import { sendVerificationCode, sendPasswordResetLink, emailDomainAcceptsMail, canSendEmail, emailIsSimulated, describeMailer } from "./mailer";
 
 const prismaClientSingleton = () => {
   return new PrismaClient();
@@ -184,6 +185,46 @@ function clearLoginAttempts(email: string): void {
 // Key: token, Value: { email, expires }
 const passwordResetTokens = new Map<string, { email: string; expires: number }>();
 
+// ── Email verification codes ───────────────────────────────────────────────
+// Key: lower-cased email. Codes are stored hashed, expire, and allow a few guesses.
+const VERIFY_CODE_TTL_MIN = 15;
+const VERIFY_MAX_ATTEMPTS = 5;
+const VERIFY_RESEND_COOLDOWN_MS = 60_000;
+// devCode is kept only on dev servers without SMTP (emailIsSimulated), where it is shown to the tester anyway.
+const verificationCodes = new Map<string, { hash: string; expires: number; attempts: number; sentAt: number; devCode?: string }>();
+const hashCode = (code: string) => crypto.createHash('sha256').update(code).digest();
+
+/**
+ * Email a fresh 6-digit code, unless one was sent within the cooldown (then the earlier code
+ * stays valid). Returns the code itself only on dev servers without SMTP, for local testing.
+ */
+async function issueVerificationCode(email: string): Promise<{ devCode?: string }> {
+  const key = normalizeEmail(email);
+  const now = Date.now();
+  const existing = verificationCodes.get(key);
+  if (existing && existing.expires > now && now - existing.sentAt < VERIFY_RESEND_COOLDOWN_MS) {
+    return existing.devCode ? { devCode: existing.devCode } : {}; // the code already sent is still valid
+  }
+  const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
+  verificationCodes.set(key, {
+    hash: hashCode(code).toString('hex'), expires: now + VERIFY_CODE_TTL_MIN * 60_000, attempts: 0, sentAt: now,
+    ...(emailIsSimulated && { devCode: code }),
+  });
+  try {
+    await sendVerificationCode(email, code, VERIFY_CODE_TTL_MIN);
+  } catch (err) {
+    verificationCodes.delete(key);
+    throw err;
+  }
+  return emailIsSimulated ? { devCode: code } : {};
+}
+
+/** Reserved test domains (RFC 2606/6761) skip the DNS check on dev servers so e2e tests work offline. */
+const isReservedTestDomain = (email: string) =>
+  process.env.NODE_ENV !== 'production' && /@([a-z0-9-]+\.)*(example\.(com|net|org)|test|localhost|invalid)$/.test(email);
+
+const EMAIL_UNAVAILABLE = "Email sign-up is temporarily unavailable because this server can't send email. Please continue with Google.";
+
 // ── Session tokens ──────────────────────────────────────────────────────────
 // Every JWT carries `sv` (session version) = the user's email_verified_at in ms (0 when unset),
 // read from the same row as the password hash that was verified. Linking Google to a local
@@ -206,7 +247,7 @@ const authenticateToken = (req: any, res: any, next: any) => {
     try {
       const user = await prisma.user.findUnique({
         where: { user_id: decodedUser.id },
-        select: { user_id: true, email: true, status: true, role_id: true, email_verified_at: true }
+        select: { user_id: true, email: true, status: true, role_id: true, email_verified: true, email_verified_at: true }
       });
       
       if (!user) {
@@ -218,6 +259,12 @@ const authenticateToken = (req: any, res: any, next: any) => {
       // so they keep working for accounts that were never re-verified.
       if ((typeof decodedUser.sv === 'number' ? decodedUser.sv : 0) !== sessionVersionOf(user)) {
         return res.status(403).json({ error: "Forbidden: Invalid or Expired Token" });
+      }
+
+      // Unverified accounts (including ones created before verification existed) must verify
+      // at their next login before anything works. Admin impersonation is exempt.
+      if (!user.email_verified && !decodedUser.impersonator) {
+        return res.status(403).json({ error: "Please verify your email address to continue.", code: 'EMAIL_NOT_VERIFIED' });
       }
       
       if (user.status === 'suspended' || user.status === 'banned') {
@@ -313,7 +360,12 @@ app.post('/api/auth/register', async (req, res) => {
     if (!pwCheck.valid) return res.status(400).json({ error: pwCheck.message });
 
     const existingUser = (await findUserIdsByEmailInsensitive(email)).length > 0;
-    if (existingUser) return res.status(400).json({ error: "This email is already registered. Try logging in instead." });
+    if (existingUser) return res.status(400).json({ error: "This email is already registered. Try logging in, or reset your password." });
+
+    if (!canSendEmail) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
+    if (!isReservedTestDomain(email) && !(await emailDomainAcceptsMail(email))) {
+      return res.status(400).json({ error: `"${email.split('@')[1]}" can't receive email. Check the address for typos (for example gmail.com).` });
+    }
 
     // bcrypt cost factor 12 (FR-AUTH-003)
     const hashedPassword = await bcrypt.hash(password, 12);
@@ -331,10 +383,20 @@ app.post('/api/auth/register', async (req, res) => {
       include: { role: true }
     });
 
-    const token = signSessionToken(newUser);
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password_hash: _, ...userWithoutPassword } = newUser;
-    res.json({ token, user: userWithoutPassword });
+    // No session until the email is verified: send the code and let the client show the code step.
+    let devCode: string | undefined;
+    try {
+      ({ devCode } = await issueVerificationCode(newUser.email));
+    } catch (mailErr) {
+      console.error("[EMAIL] Failed to send verification code:", mailErr);
+      return res.json({ verification_required: true, email: newUser.email, message: "Account created, but we couldn't send the code. Use \"Resend code\" in a moment." });
+    }
+    res.json({
+      verification_required: true,
+      email: newUser.email,
+      message: `We sent a 6-digit code to ${newUser.email}.`,
+      ...(devCode && { dev_code: devCode }),
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Server error" });
@@ -377,6 +439,23 @@ app.post('/api/auth/login', async (req, res) => {
     // Only reveal account status to someone who proved the password.
     if (user.status === 'suspended' || user.status === 'banned') {
       return res.status(403).json({ error: "Account suspended. Please contact support." });
+    }
+
+    if (!user.email_verified) {
+      clearLoginAttempts(email);
+      if (!canSendEmail) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
+      try {
+        const { devCode } = await issueVerificationCode(user.email);
+        return res.status(403).json({
+          error: `Please verify your email first. We sent a 6-digit code to ${user.email}.`,
+          code: 'EMAIL_NOT_VERIFIED',
+          email: user.email,
+          ...(devCode && { dev_code: devCode }),
+        });
+      } catch (mailErr) {
+        console.error("[EMAIL] Failed to send verification code:", mailErr);
+        return res.status(503).json({ error: "We couldn't send your verification code. Please try again in a moment." });
+      }
     }
 
     // Successful login — clear lockout
@@ -521,6 +600,76 @@ app.post('/api/auth/google', async (req, res) => {
   }
 });
 
+// POST /api/auth/verify-email — confirm the 6-digit code, then start a session
+app.post('/api/auth/verify-email', async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body.email);
+    const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+    if (!email || !/^\d{6}$/.test(code)) return res.status(400).json({ error: "Enter the 6-digit code from your email." });
+
+    const user = await findUserByEmail(req.body.email, { role: true });
+    const entry = verificationCodes.get(email);
+    if (!user || !entry || entry.expires < Date.now()) {
+      if (entry) verificationCodes.delete(email);
+      return res.status(400).json({ error: "This code has expired or is invalid. Request a new code." });
+    }
+    if (user.email_verified) {
+      verificationCodes.delete(email);
+      return res.status(400).json({ error: "This email is already verified. Please log in." });
+    }
+    if (entry.attempts >= VERIFY_MAX_ATTEMPTS) {
+      verificationCodes.delete(email);
+      return res.status(429).json({ error: "Too many incorrect attempts. Request a new code." });
+    }
+    if (!crypto.timingSafeEqual(hashCode(code), Buffer.from(entry.hash, 'hex'))) {
+      entry.attempts += 1;
+      const left = VERIFY_MAX_ATTEMPTS - entry.attempts;
+      if (left <= 0) verificationCodes.delete(email);
+      return res.status(400).json({ error: left > 0 ? `Incorrect code. ${left} attempt(s) left.` : "Too many incorrect attempts. Request a new code." });
+    }
+
+    verificationCodes.delete(email);
+    if (user.status === 'suspended' || user.status === 'banned') {
+      return res.status(403).json({ error: "Account suspended. Please contact support." });
+    }
+    // Changing email_verified_at also bumps the session version (see signSessionToken).
+    const verified = await prisma.user.update({
+      where: { user_id: user.user_id },
+      data: { email_verified: true, email_verified_at: new Date(), last_login_at: new Date() },
+      include: { role: true },
+    });
+    const token = signSessionToken(verified);
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password_hash: _, ...userWithoutPassword } = verified;
+    res.json({ token, user: userWithoutPassword });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// POST /api/auth/resend-verification — same response whether or not the account exists
+app.post('/api/auth/resend-verification', async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body.email);
+    if (!email) return res.status(400).json({ error: "Email is required" });
+    if (!canSendEmail) return res.status(503).json({ error: EMAIL_UNAVAILABLE });
+    const user = await findUserByEmail(req.body.email);
+    let devCode: string | undefined;
+    if (user && !user.email_verified) {
+      try {
+        ({ devCode } = await issueVerificationCode(user.email));
+      } catch (mailErr) {
+        console.error("[EMAIL] Failed to resend verification code:", mailErr);
+      }
+    }
+    res.json({ message: "If that account still needs verification, a new code is on its way.", ...(devCode && { dev_code: devCode }) });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 // GET /api/auth/me — get profile
 app.get('/api/auth/me', authenticateToken, async (req: any, res: any) => {
   try {
@@ -635,11 +784,12 @@ app.put('/api/users/me/password', authenticateToken, async (req: any, res: any) 
     if (!valid) return res.status(400).json({ error: "Current password is incorrect" });
 
     const newHash = await bcrypt.hash(new_password, 12);
-    await prisma.user.update({
+    // Bumping the session version signs out every other device; this session gets a fresh token.
+    const updated = await prisma.user.update({
       where: { user_id: req.user.id },
-      data: { password_hash: newHash }
+      data: { password_hash: newHash, email_verified_at: new Date() }
     });
-    res.json({ success: true, message: "Password updated successfully." });
+    res.json({ success: true, message: "Password updated successfully.", token: signSessionToken(updated) });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Server error" });
@@ -651,6 +801,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     if (!email) return res.status(400).json({ error: "Email is required" });
+    if (!canSendEmail) return res.status(503).json({ error: "Password reset by email is unavailable because this server can't send email." });
 
     const user = await findUserByEmail(req.body.email);
 
@@ -663,20 +814,18 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     const expires = Date.now() + 60 * 60 * 1000; // 1 hour
     passwordResetTokens.set(token, { email: user.email, expires });
 
-    // TODO: send `resetLink` by email. No mail provider is configured yet, so in
-    // development the link is logged (and the token returned below). Reset tokens are
-    // never written to production logs: anyone with log access could take over accounts.
+    // Reset tokens are never written to production logs: anyone with log access could take over accounts.
     const resetLink = `${req.protocol}://${req.get('host')}/?reset_token=${token}`;
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`\n[PASSWORD RESET] Link for ${user.email}:\n  → ${resetLink}\n`);
-    } else {
-      console.warn(`[PASSWORD RESET] Reset requested for a registered account, but no email provider is configured.`);
+    try {
+      await sendPasswordResetLink(user.email, resetLink, 60);
+    } catch (mailErr) {
+      console.error("[EMAIL] Failed to send password reset link:", mailErr);
     }
 
     res.json({
       message: "If that email is registered, a reset link has been sent.",
       // In dev mode, expose token for testing
-      ...(process.env.NODE_ENV !== 'production' && { dev_reset_token: token })
+      ...(emailIsSimulated && { dev_reset_token: token })
     });
   } catch (error) {
     console.error(error);
@@ -706,10 +855,13 @@ app.post('/api/auth/reset-password', async (req, res) => {
     if (!user) return res.status(404).json({ error: "User not found" });
 
     const newHash = await bcrypt.hash(new_password, 12);
+    // The emailed link proves the user owns the address (so the account counts as verified), and
+    // bumping email_verified_at signs out every existing session (e.g. an attacker's).
     await prisma.user.update({
       where: { user_id: user.user_id },
-      data: { password_hash: newHash }
+      data: { password_hash: newHash, email_verified: true, email_verified_at: new Date() }
     });
+    verificationCodes.delete(normalizeEmail(user.email));
 
     passwordResetTokens.delete(token);
     clearLoginAttempts(normalizeEmail(record.email)); // clear any lockout
@@ -2355,6 +2507,12 @@ async function printStartupDashboard(port: number, mode: string) {
     'Google OAuth',
     googleId && googleId !== 'dummy_client_id' ? `${c.green}Configured${c.reset}` : `${c.yellow}Disabled${c.reset}`,
     googleId && googleId !== 'dummy_client_id' ? `•••${googleId.slice(-6)}` : 'VITE_GOOGLE_CLIENT_ID not set'
+  );
+  statusRow(
+    canSendEmail && !emailIsSimulated ? ok : warn,
+    'Email (SMTP)',
+    canSendEmail && !emailIsSimulated ? `${c.green}Configured${c.reset}` : canSendEmail ? `${c.yellow}Console only${c.reset}` : `${c.red ?? c.yellow}MISSING${c.reset}`,
+    describeMailer()
   );
   statusRow(
     stripeKey ? ok : warn,

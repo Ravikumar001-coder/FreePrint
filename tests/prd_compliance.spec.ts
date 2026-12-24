@@ -9,16 +9,28 @@
  * avoiding per-test registrations that exhaust the rate limiter.
  */
 
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Page, APIRequestContext } from '@playwright/test';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 const rand = () => Math.random().toString(36).substring(2, 8);
 
+/**
+ * Sign up and confirm the emailed code. Dev servers without SMTP return the code as
+ * `dev_code`. Resolves to the verify-email response, which carries { token, user }.
+ */
+async function registerAndVerify(request: APIRequestContext, options: { data: { name: string; email: string; password: string } }) {
+  const reg = await request.post('/api/auth/register', options);
+  if (reg.status() !== 200) return reg;
+  const { dev_code, email } = await reg.json();
+  if (!dev_code) throw new Error('No dev_code returned: run e2e tests against a dev server without SMTP configured.');
+  return request.post('/api/auth/verify-email', { data: { email, code: dev_code } });
+}
+
 async function registerUser(page: Page, name = 'Test User') {
   const email = `prd_${rand()}@playwright.test`;
   const password = 'TestPass123!';
-  const resp = await page.request.post('/api/auth/register', {
+  const resp = await registerAndVerify(page.request, {
     data: { name, email, password },
   });
   if (resp.status() !== 200) {
@@ -37,6 +49,9 @@ async function loginViaUI(page: Page, email: string, password: string) {
   await page.fill('input[placeholder="Email Address"]', email);
   await page.fill('input[placeholder="Password"]', password);
   await page.click('button:has-text("Sign Up")');
+  // Dev server: the emailed code is filled in automatically.
+  await expect(page.getByRole('dialog', { name: 'Verify Your Email' })).toBeVisible();
+  await page.click('button:has-text("Verify Email")');
   await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible({ timeout: 10000 });
 }
 
@@ -62,7 +77,7 @@ test.describe('FR-AUTH: Authentication Requirements', () => {
   test.beforeAll(async ({ request }) => {
     sharedEmail = `shared_auth_${rand()}@playwright.test`;
     sharedPassword = 'TestPass123!';
-    const resp = await request.post('/api/auth/register', {
+    const resp = await registerAndVerify(request, {
       data: { name: 'Shared Auth User', email: sharedEmail, password: sharedPassword },
     });
     expect(resp.status()).toBe(200);
@@ -144,7 +159,7 @@ test.describe('FR-RBAC: Role-Based Access Control', () => {
 
   test.beforeAll(async ({ request }) => {
     // Register a standard student user
-    const studentResp = await request.post('/api/auth/register', {
+    const studentResp = await registerAndVerify(request, {
       data: { name: 'RBAC Student', email: `rbac_student_${rand()}@playwright.test`, password: 'TestPass123!' },
     });
     expect(studentResp.status()).toBe(200);
@@ -153,7 +168,7 @@ test.describe('FR-RBAC: Role-Based Access Control', () => {
     studentUserId = studentData.user.user_id;
 
     // Register a second user to be our admin
-    const adminResp = await request.post('/api/auth/register', {
+    const adminResp = await registerAndVerify(request, {
       data: { name: 'RBAC Admin', email: `rbac_admin_${rand()}@playwright.test`, password: 'TestPass123!' },
     });
     expect(adminResp.status()).toBe(200);
@@ -446,7 +461,7 @@ test.describe('FR-PROC: PDF Processing Engine', () => {
   test.beforeAll(async ({ request }) => {
     loginEmail = `proc_${rand()}@playwright.test`;
     loginPassword = 'TestPass123!';
-    const resp = await request.post('/api/auth/register', {
+    const resp = await registerAndVerify(request, {
       data: { name: 'Proc User', email: loginEmail, password: loginPassword },
     });
     expect(resp.status()).toBe(200);
@@ -551,7 +566,7 @@ test.describe('FR-ADMIN: Admin API Requirements', () => {
   let adminToken: string;
 
   test.beforeAll(async ({ request }) => {
-    const resp = await request.post('/api/auth/register', {
+    const resp = await registerAndVerify(request, {
       data: { name: 'Admin API User', email: `admin_api_${rand()}@playwright.test`, password: 'TestPass123!' },
     });
     expect(resp.status()).toBe(200);
@@ -612,13 +627,13 @@ test.describe('FR-PRESET: Preset Management (API)', () => {
   let user2Token: string;
 
   test.beforeAll(async ({ request }) => {
-    const r1 = await request.post('/api/auth/register', {
+    const r1 = await registerAndVerify(request, {
       data: { name: 'Preset User 1', email: `preset1_${rand()}@playwright.test`, password: 'TestPass123!' },
     });
     expect(r1.status()).toBe(200);
     user1Token = (await r1.json()).token;
 
-    const r2 = await request.post('/api/auth/register', {
+    const r2 = await registerAndVerify(request, {
       data: { name: 'Preset User 2', email: `preset2_${rand()}@playwright.test`, password: 'TestPass123!' },
     });
     expect(r2.status()).toBe(200);
@@ -765,7 +780,7 @@ test.describe('UI Integration', () => {
 test.describe('FR-SUB: Plan selection', () => {
   test('FR-SUB | Selecting the free plan by slug stores the slug and can be repeated', async ({ request }) => {
     const email = `pw_plan_${Math.random().toString(36).substring(2, 8)}@example.com`;
-    const reg = await request.post('/api/auth/register', { data: { name: 'Plan User', email, password: 'Password123!' } });
+    const reg = await registerAndVerify(request, { data: { name: 'Plan User', email, password: 'Password123!' } });
     const { token } = await reg.json();
     const headers = { Authorization: `Bearer ${token}` };
 

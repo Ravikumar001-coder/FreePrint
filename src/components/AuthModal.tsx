@@ -1,13 +1,14 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Mail, Lock, User, Loader2, X, AlertCircle, CheckCircle2, Eye, EyeOff, KeyRound } from "lucide-react";
+import { Mail, Lock, User, Loader2, X, AlertCircle, CheckCircle2, Eye, EyeOff, KeyRound, ShieldCheck } from "lucide-react";
 import { GoogleLogin } from "@react-oauth/google";
-import { useAuth, AuthMode, AuthError, NETWORK_ERROR_MESSAGE } from "../auth/AuthContext";
+import { useAuth, AuthMode, AuthError, NETWORK_ERROR_MESSAGE, VerificationPending } from "../auth/AuthContext";
 import { GOOGLE_ENABLED } from "../auth/config";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MIN_PASSWORD = 8;
+const RESEND_COOLDOWN_S = 60;
 
-type FieldName = "name" | "email" | "password" | "resetToken";
+type FieldName = "name" | "email" | "password" | "resetToken" | "code";
 type FieldErrors = Partial<Record<FieldName, string>>;
 
 const PASSWORD_RULES: { test: (pw: string) => boolean; label: string }[] = [
@@ -20,12 +21,17 @@ const PASSWORD_RULES: { test: (pw: string) => boolean; label: string }[] = [
 const COPY: Record<AuthMode, { title: string; subtitle: string; submit: string }> = {
   login: { title: "Welcome Back", subtitle: "Log in to continue your printing tasks.", submit: "Log In" },
   register: { title: "Create Account", subtitle: "Register to unlock free PDF processing.", submit: "Sign Up" },
+  "verify-email": { title: "Verify Your Email", subtitle: "Enter the 6-digit code we emailed you.", submit: "Verify Email" },
   "forgot-password": { title: "Reset Password", subtitle: "Enter your email to receive a password reset link.", submit: "Send Reset Link" },
   "reset-password": { title: "Set New Password", subtitle: "Enter the reset code from your email and choose a new password.", submit: "Update Password" },
 };
 
-function validate(mode: AuthMode, v: { name: string; email: string; password: string; resetToken: string }): FieldErrors {
+function validate(mode: AuthMode, v: { name: string; email: string; password: string; resetToken: string; code: string }): FieldErrors {
   const errors: FieldErrors = {};
+  if (mode === "verify-email") {
+    if (!/^\d{6}$/.test(v.code)) errors.code = "Enter the 6-digit code from your email.";
+    return errors;
+  }
   if (mode === "register" && v.name.trim().length < 2) errors.name = "Please enter your full name.";
   if (mode !== "reset-password") {
     if (!v.email.trim()) errors.email = "Email is required.";
@@ -65,7 +71,7 @@ export default function AuthModal() {
 }
 
 function AuthDialog() {
-  const { authModal, closeAuthModal, login, register, loginWithGoogle, requestPasswordReset, resetPassword } = useAuth();
+  const { authModal, closeAuthModal, login, register, verifyEmail, resendVerification, loginWithGoogle, requestPasswordReset, resetPassword } = useAuth();
   const ids = useId();
   const [mode, setMode] = useState<AuthMode>(authModal.mode);
   const [name, setName] = useState("");
@@ -77,8 +83,11 @@ function AuthDialog() {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState<"form" | "google" | null>(null);
+  const [submitting, setSubmitting] = useState<"form" | "google" | "resend" | null>(null);
   const [googleWidth, setGoogleWidth] = useState(320);
+  const [code, setCode] = useState("");
+  const [verifyEmailAddr, setVerifyEmailAddr] = useState("");
+  const [resendIn, setResendIn] = useState(0);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const googleBoxRef = useRef<HTMLDivElement>(null);
@@ -87,6 +96,7 @@ function AuthDialog() {
     email: useRef<HTMLInputElement>(null),
     password: useRef<HTMLInputElement>(null),
     resetToken: useRef<HTMLInputElement>(null),
+    code: useRef<HTMLInputElement>(null),
   };
   const busy = submitting !== null;
   const busyRef = useRef(busy);
@@ -144,7 +154,10 @@ function AuthDialog() {
 
   // Auto-focus the first field whenever the form changes.
   useEffect(() => {
-    const target = mode === "register" ? fieldRefs.name : mode === "reset-password" ? (resetToken ? fieldRefs.password : fieldRefs.resetToken) : fieldRefs.email;
+    const target = mode === "register" ? fieldRefs.name
+      : mode === "verify-email" ? fieldRefs.code
+      : mode === "reset-password" ? (resetToken ? fieldRefs.password : fieldRefs.resetToken)
+      : fieldRefs.email;
     target.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
@@ -160,16 +173,24 @@ function AuthDialog() {
     return () => ro.disconnect();
   }, [mode]);
 
-  const values = { name, email, password, resetToken };
+  const values = { name, email, password, resetToken, code };
 
   // After the first submit, keep field errors live as the user types.
   useEffect(() => {
     if (submitAttempted) setFieldErrors(validate(mode, values));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [name, email, password, resetToken, submitAttempted, mode]);
+  }, [name, email, password, resetToken, code, submitAttempted, mode]);
+
+  // Countdown for the "Resend code" button.
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn(s => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
 
   const switchMode = (next: AuthMode) => {
     setMode(next);
+    setCode("");
     setPassword("");
     setShowPassword(false);
     setSubmitAttempted(false);
@@ -186,7 +207,7 @@ function AuthDialog() {
     setSubmitAttempted(true);
     const errors = validate(mode, values);
     setFieldErrors(errors);
-    const firstInvalid = (["name", "email", "resetToken", "password"] as FieldName[]).find(f => errors[f]);
+    const firstInvalid = (["name", "email", "code", "resetToken", "password"] as FieldName[]).find(f => errors[f]);
     if (firstInvalid) {
       fieldRefs[firstInvalid].current?.focus();
       return;
@@ -198,7 +219,9 @@ function AuthDialog() {
       if (mode === "login") {
         await login(cleanEmail, password);
       } else if (mode === "register") {
-        await register(name.trim(), cleanEmail, password);
+        startVerification(await register(name.trim(), cleanEmail, password));
+      } else if (mode === "verify-email") {
+        await verifyEmail(verifyEmailAddr, code);
       } else if (mode === "forgot-password") {
         const result = await requestPasswordReset(cleanEmail);
         if (result.devResetToken) {
@@ -216,11 +239,53 @@ function AuthDialog() {
         setNotice(message);
       }
     } catch (err) {
+      if (err instanceof AuthError && err.code === "EMAIL_NOT_VERIFIED") {
+        startVerification(err.data as VerificationPending);
+        return;
+      }
       setFormError(messageOf(err));
       if (mode === "login") {
         setPassword("");
         fieldRefs.password.current?.focus();
+      } else if (mode === "verify-email") {
+        setCode("");
+        fieldRefs.code.current?.focus();
       }
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  // Move to the code step (after sign-up, or a login to an unverified account).
+  const startVerification = (pending: VerificationPending) => {
+    switchMode("verify-email");
+    setVerifyEmailAddr(pending.email);
+    setResendIn(RESEND_COOLDOWN_S);
+    if (pending.devCode) {
+      setCode(pending.devCode);
+      setNotice("Development mode: no email was sent, so the code has been filled in for you.");
+    } else {
+      setNotice(`${pending.message} It can take a minute; check your spam folder too.`);
+    }
+  };
+
+  const handleResend = async () => {
+    if (busy || resendIn > 0) return;
+    setFormError(null);
+    setNotice(null);
+    setSubmitting("resend");
+    try {
+      const result = await resendVerification(verifyEmailAddr);
+      setResendIn(RESEND_COOLDOWN_S);
+      if (result.devCode) {
+        setCode(result.devCode);
+        setNotice("Development mode: new code filled in.");
+      } else {
+        setNotice(`A new code is on its way to ${verifyEmailAddr}.`);
+      }
+      fieldRefs.code.current?.focus();
+    } catch (err) {
+      setFormError(messageOf(err));
     } finally {
       setSubmitting(null);
     }
@@ -295,7 +360,9 @@ function AuthDialog() {
         <div className="p-6 sm:p-8">
           <h2 id={titleId} className="text-2xl font-bold text-slate-800 mb-1 pr-8">{copy.title}</h2>
           <p id={descId} className="text-sm text-slate-500 mb-6">
-            {mode === "login" && authModal.reason ? authModal.reason : copy.subtitle}
+            {mode === "login" && authModal.reason ? authModal.reason
+              : mode === "verify-email" && verifyEmailAddr ? <>Enter the 6-digit code we emailed to <b className="text-slate-700 break-all">{verifyEmailAddr}</b>.</>
+              : copy.subtitle}
           </p>
 
           {formError && (
@@ -335,7 +402,31 @@ function AuthDialog() {
               </div>
             )}
 
-            {mode !== "reset-password" && (
+            {mode === "verify-email" && (
+              <div>
+                <label htmlFor={`${ids}-code`} className="sr-only">Verification code</label>
+                <div className="relative">
+                  <ShieldCheck size={16} className="absolute left-3 top-3 text-slate-400 pointer-events-none" />
+                  <input
+                    ref={fieldRefs.code}
+                    id={`${ids}-code`}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="6-digit code"
+                    className={`${inputClass("code")} font-mono tracking-[0.4em] text-base`}
+                    value={code}
+                    onChange={e => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    disabled={busy}
+                    {...a11y("code")}
+                  />
+                </div>
+                {fieldError("code")}
+              </div>
+            )}
+
+            {mode !== "reset-password" && mode !== "verify-email" && (
               <div>
                 <label htmlFor={`${ids}-email`} className="sr-only">Email address</label>
                 <div className="relative">
@@ -383,7 +474,7 @@ function AuthDialog() {
               </div>
             )}
 
-            {mode !== "forgot-password" && (
+            {mode !== "forgot-password" && mode !== "verify-email" && (
               <div>
                 <label htmlFor={`${ids}-password`} className="sr-only">{mode === "reset-password" ? "New password" : "Password"}</label>
                 <div className="relative">
@@ -451,9 +542,23 @@ function AuthDialog() {
               className="w-full bg-indigo-600 text-white rounded-xl py-2.5 font-bold text-sm hover:bg-indigo-700 disabled:opacity-70 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-all cursor-pointer"
             >
               {submitting === "form" && <Loader2 size={16} className="animate-spin" />}
-              {submitting === "form" ? (mode === "forgot-password" ? "Sending…" : mode === "reset-password" ? "Updating…" : mode === "register" ? "Creating account…" : "Logging in…") : copy.submit}
+              {submitting === "form" ? (mode === "forgot-password" ? "Sending…" : mode === "reset-password" ? "Updating…" : mode === "register" ? "Creating account…" : mode === "verify-email" ? "Verifying…" : "Logging in…") : copy.submit}
             </button>
           </form>
+
+          {mode === "verify-email" && (
+            <div className="mt-3 text-center text-xs text-slate-500">
+              Didn't get it?{" "}
+              <button
+                type="button"
+                className="text-indigo-600 font-semibold hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer disabled:cursor-default"
+                onClick={handleResend}
+                disabled={busy || resendIn > 0}
+              >
+                {submitting === "resend" ? "Sending…" : resendIn > 0 ? `Resend code in ${resendIn}s` : "Resend code"}
+              </button>
+            </div>
+          )}
 
           {mode === "forgot-password" && (
             <div className="mt-3 text-center">
@@ -509,7 +614,7 @@ function AuthDialog() {
               </>
             ) : (
               <>
-                {mode === "register" ? "Already have an account?" : "Remembered your password?"}{" "}
+                {mode === "register" ? "Already have an account?" : mode === "verify-email" ? "Wrong email or already verified?" : "Remembered your password?"}{" "}
                 <button type="button" disabled={busy} className="text-indigo-600 font-bold hover:underline cursor-pointer" onClick={() => switchMode("login")}>
                   Log in here
                 </button>

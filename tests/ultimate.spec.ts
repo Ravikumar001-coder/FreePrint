@@ -16,6 +16,8 @@ test.describe('Ultimate E2E Imposify Flow', () => {
     await page.fill('input[placeholder="Email Address"]', testEmail);
     await page.fill('input[placeholder="Password"]', 'Password123!');
     await page.click('button:has-text("Sign Up")');
+    await expect(page.getByRole('dialog', { name: 'Verify Your Email' })).toBeVisible();
+    await page.click('button:has-text("Verify Email")');
     await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible({ timeout: 10000 });
 
     // 3. Layout configuration (Preset changes)

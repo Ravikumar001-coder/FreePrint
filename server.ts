@@ -274,21 +274,31 @@ async function issueVerificationCode(email: string): Promise<{ verificationToken
   return { verificationToken: entry.sessionToken, ...(emailIsSimulated() && { devCode: code }) };
 }
 
-/** Firebase ID tokens already exchanged for a session (sha256 → expiry ms): each works once. */
+/** Firebase ID tokens already used, or being used right now (sha256 of the signed part → expiry ms): each works once. */
 const exchangedFirebaseTokens = new Map<string, number>();
 /** A Firebase sign-in older than this can't start a session (allows time to click the email link). */
 const FIREBASE_MAX_AUTH_AGE_S = 60 * 60;
 /** Proof, from this server, that the browser knew an existing account's password (see /api/auth/firebase). */
 const FIREBASE_LINK_PURPOSE = 'firebase-link';
-const signFirebaseLinkToken = (user: { user_id: string; email: string }) =>
-  jwt.sign({ purpose: FIREBASE_LINK_PURPOSE, uid: user.user_id, email: user.email }, JWT_SECRET, { expiresIn: '24h' });
-function firebaseLinkTokenUser(token: unknown): string | null {
-  if (typeof token !== 'string' || !token || token.length > 2048) return null;
+/** Ties a link token to the password it proved: a reset or a Google link changes it and voids the token. */
+const passwordDigest = (hash: string) => crypto.createHash('sha256').update(hash).digest('hex').slice(0, 32);
+const signFirebaseLinkToken = (user: { user_id: string; email: string; password_hash: string | null; email_verified_at?: Date | null }) =>
+  jwt.sign(
+    { purpose: FIREBASE_LINK_PURPOSE, uid: user.user_id, sv: sessionVersionOf(user), ph: passwordDigest(user.password_hash || '') },
+    JWT_SECRET,
+    // Long enough to open the verification email; no longer.
+    { expiresIn: FIREBASE_MAX_AUTH_AGE_S },
+  );
+/** True only if the token was issued for this account in its current state (same password, same session version, no Google link). */
+function linkTokenMatches(token: unknown, user: { user_id: string; password_hash: string | null; oauth_provider_id?: string | null; email_verified_at?: Date | null }): boolean {
+  if (typeof token !== 'string' || !token || token.length > 2048) return false;
+  if (!user.password_hash || user.oauth_provider_id) return false;
   try {
     const d: any = jwt.verify(token, JWT_SECRET);
-    return d?.purpose === FIREBASE_LINK_PURPOSE && typeof d.uid === 'string' ? d.uid : null;
+    return d?.purpose === FIREBASE_LINK_PURPOSE && d.uid === user.user_id
+      && d.sv === sessionVersionOf(user) && d.ph === passwordDigest(user.password_hash);
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -448,6 +458,11 @@ async function writeAuditLog(opts: {
 // POST /api/auth/register — FR-AUTH-001
 app.post('/api/auth/register', async (req, res) => {
   try {
+    if (firebaseEnabled()) {
+      // With Firebase on, sign-up goes through Firebase (which verifies the email). Local rows made here
+      // would be unverified, and could squat someone else's address.
+      return res.status(410).json({ error: "Sign-up has moved: please use the sign-up form again (refresh the page)." });
+    }
     const { name, password } = req.body;
     const email = normalizeEmail(req.body.email);
     if (!name || !email || !password) return res.status(400).json({ error: "Missing fields" });
@@ -640,6 +655,8 @@ app.post('/api/auth/check-email', async (req, res) => {
 
 // POST /api/auth/firebase — exchange a Firebase ID token (email/password, email verified) for a session
 app.post('/api/auth/firebase', async (req, res) => {
+  let reservedKey: string | null = null;
+  let issued = false;
   try {
     if (!firebaseEnabled()) {
       return res.status(503).json({ error: "Email sign-in with Firebase is not configured on this server." });
@@ -665,10 +682,15 @@ app.post('/api/auth/firebase', async (req, res) => {
       return res.status(403).json({ error: "Please verify your email first: open the link we emailed you.", code: 'EMAIL_NOT_VERIFIED' });
     }
     // Only fresh sign-ins, and each token once: a leaked ID token can't be turned into a new session later.
-    const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
+    // Keyed on the signed part (header.payload): the signature's text can be re-encoded without
+    // changing what it verifies, so it mustn't be part of the key.
+    const tokenKey = crypto.createHash('sha256').update(idToken.split('.').slice(0, 2).join('.')).digest('hex');
     if (!decoded.auth_time || Date.now() / 1000 - decoded.auth_time > FIREBASE_MAX_AUTH_AGE_S || exchangedFirebaseTokens.has(tokenKey)) {
       return res.status(401).json({ error: "Your sign-in timed out. Please log in again." });
     }
+    // Reserve it now, before anything else awaits, so two requests racing with one token can't both pass.
+    exchangedFirebaseTokens.set(tokenKey, decoded.exp * 1000);
+    reservedKey = tokenKey;
 
     const email = normalizeEmail(decoded.email);
     if (!email) return res.status(400).json({ error: "Invalid email address." });
@@ -681,16 +703,24 @@ app.post('/api/auth/firebase', async (req, res) => {
       // and if the owner clicks the verification email Firebase sends them, that account becomes
       // verified with the stranger's password. So the first link needs proof from this browser that
       // it knew the account's password: the link token from /api/auth/login (FIREBASE_MIGRATION_REQUIRED).
-      if (firebaseLinkTokenUser(req.body?.link_token) !== user.user_id) {
-        return res.status(409).json({
-          error: "This email already has an account. Log in with that account's password, or continue with Google.",
-          code: 'LINK_REQUIRED',
-        });
-      }
+      // The token must also match the account as it is now: same password, same session version, not
+      // linked to Google since. A password reset or a Google link in between voids it.
+      const linkRequired = () => res.status(409).json({
+        error: "This email already has an account. Log in with that account's password, or continue with Google.",
+        code: 'LINK_REQUIRED',
+      });
+      if (!linkTokenMatches(req.body?.link_token, user)) return linkRequired();
       // Proven: drop the old local password (Firebase holds the password now) and change
       // email_verified_at, the session version, so every token issued before this moment is revoked.
-      user = await prisma.user.update({
-        where: { user_id: user.user_id },
+      // Conditional on the state just checked, so a Google link or reset landing in between wins.
+      const linked = await prisma.user.updateMany({
+        where: {
+          user_id: user.user_id,
+          password_hash: user.password_hash,
+          oauth_provider_id: null,
+          auth_provider: user.auth_provider,
+          email_verified_at: user.email_verified_at,
+        },
         data: {
           password_hash: null,
           email_verified: true,
@@ -698,8 +728,10 @@ app.post('/api/auth/firebase', async (req, res) => {
           auth_provider: 'firebase',
           ...(!user.full_name && requestedName && { full_name: requestedName }),
         },
-        include: { role: true },
       });
+      if (linked.count !== 1) return linkRequired();
+      user = await prisma.user.findUnique({ where: { user_id: user.user_id }, include: { role: true } });
+      if (!user) return linkRequired();
     }
 
     if (!user) {
@@ -736,14 +768,17 @@ app.post('/api/auth/firebase', async (req, res) => {
       include: { role: true },
     });
 
-    exchangedFirebaseTokens.set(tokenKey, decoded.exp * 1000);
     const token = signSessionToken(user);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { password_hash: _, ...userWithoutPassword } = user;
+    issued = true;
     res.json({ token, user: userWithoutPassword });
   } catch (error) {
     console.error("Firebase Auth Error:", error);
     res.status(500).json({ error: "Sign-in failed. Please try again." });
+  } finally {
+    // A refused attempt (e.g. LINK_REQUIRED, then the client logs in and retries) may use the token again.
+    if (reservedKey && !issued) exchangedFirebaseTokens.delete(reservedKey);
   }
 });
 
